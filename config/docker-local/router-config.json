@@ -3,11 +3,21 @@
         {
             "type": "shotl-demand-responsive-transportation",
             "enabled": true,
-            "estimationsURL": "http://localhost:60011/",
-            "areasURL": "http://localhost:60000/",
+            "estimationsURL": "http://rides/",
+            "areasURL": "http://areas/",
             "providerName": "Shotl"
         }
     ],
+    "server": {
+        "traceParameters": [
+            {
+                "httpRequestHeader": "X-Request-Id",
+                "httpResponseHeader": "X-Request-Id",
+                "logKey": "correlationId",
+                "generateIdIfMissing": false
+            }
+        ]
+    },
     "routingDefaults": {
         "accessEgress": {
             "maxStopCountForMode": {
