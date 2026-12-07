@@ -137,11 +137,9 @@ public class PerRequestDemandResponsiveTransportationService
         userId,
         areaId,
         rideType,
-        item.from(),
-        item.to(),
+        item,
         regularPassengers,
-        wheelchairPassengers,
-        item.pickupTime()
+        wheelchairPassengers
       );
       keys.add(key);
       if (!cache.containsKey(key)) {

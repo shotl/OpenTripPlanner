@@ -141,4 +141,32 @@ class PerRequestBatchTest {
     assertNull(second.get(0));
     assertEquals("e2", second.get(1).id());
   }
+
+  /**
+   * An access timed to its train is cached by its exact dropoff time: never merged with a pickup
+   * item at the same time, nor with the dropoff of the next train (pickup times round to 5 min).
+   */
+  @Test
+  void keysADropoffItemByItsExactDropoffTime() {
+    var delegate = new Recording();
+    var cache = new PerRequestDemandResponsiveTransportationService(delegate);
+    var from = new WgsCoordinate(41.38, 2.17);
+    var stop = new WgsCoordinate(41.40, 2.18);
+
+    var answers = ask(
+      cache,
+      List.of(
+        new DrtEstimateItem(from, stop, AT),
+        DrtEstimateItem.byDropoff(from, stop, AT),
+        DrtEstimateItem.byDropoff(from, stop, AT.plusSeconds(60)),
+        DrtEstimateItem.byDropoff(from, stop, AT.plusSeconds(60))
+      )
+    );
+
+    assertEquals(List.of(3), delegate.batchSizes);
+    assertEquals("e0", answers.get(0).id());
+    assertNull(answers.get(1));
+    assertEquals("e2", answers.get(2).id());
+    assertSame(answers.get(2), answers.get(3));
+  }
 }

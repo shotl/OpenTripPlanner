@@ -120,6 +120,83 @@ public abstract class CachingDemandResponsiveTransportationService
     }
   }
 
+  @Override
+  public ShotlArrivalEstimateResponse arrivalTimesByDropoff(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    try {
+      return queryArrivalTimesByDropoff(
+        paxAppId,
+        areaId,
+        userId,
+        rideType,
+        fromCoordinate,
+        toCoordinate,
+        regularPassengers,
+        wheelchairPassengers,
+        desiredDropoffTime,
+        context,
+        passengerFareType,
+        acceptLanguage,
+        requestId,
+        areaTimezone
+      );
+    } catch (ShotlBusinessRejectionException rejection) {
+      LOG.warn(
+        "[DRT] API BUSINESS REJECTION | context={} | areaId={} | code={} | message={}",
+        context,
+        areaId,
+        rejection.getCode(),
+        rejection.getMessage()
+      );
+      return null;
+    } catch (Exception e) {
+      LOG.error(
+        "[DRT] API ERROR | context={} | areaId={} | error={}",
+        context,
+        areaId,
+        e.getMessage()
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Query the DRT service for the estimate of a leg by its latest desired dropoff time.
+   * Providers that cannot place a ride by its dropoff time keep this default (no estimate).
+   */
+  protected ShotlArrivalEstimateResponse queryArrivalTimesByDropoff(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    return null;
+  }
+
   /**
    * Query the DRT service for arrival time estimates.
    * <p>

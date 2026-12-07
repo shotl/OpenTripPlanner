@@ -2,6 +2,8 @@ package org.opentripplanner.ext.demandresponsivetransportation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.opentripplanner.model.plan.PlanTestConstants.A;
 import static org.opentripplanner.model.plan.PlanTestConstants.B;
 import static org.opentripplanner.model.plan.PlanTestConstants.C;
@@ -13,6 +15,7 @@ import static org.opentripplanner.model.plan.PlanTestConstants.T11_10;
 import static org.opentripplanner.model.plan.PlanTestConstants.T11_20;
 import static org.opentripplanner.model.plan.TestItineraryBuilder.newItinerary;
 import static org.opentripplanner.model.plan.TestItineraryBuilder.newTime;
+import static org.opentripplanner.utils.time.TimeUtils.time;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -39,6 +42,7 @@ class DecorateWithDRTTest {
   static final class FakeService implements DemandResponsiveTransportationService {
 
     final List<DrtEstimateItem> asked = new ArrayList<>();
+    int batches = 0;
     private final Function<DrtEstimateItem, ShotlArrivalEstimateResponse> answer;
 
     FakeService(Function<DrtEstimateItem, ShotlArrivalEstimateResponse> answer) {
@@ -82,6 +86,7 @@ class DecorateWithDRTTest {
       String areaTimezone,
       List<DrtEstimateItem> items
     ) {
+      batches++;
       asked.addAll(items);
       return items.stream().map(answer).toList();
     }
@@ -179,5 +184,151 @@ class DecorateWithDRTTest {
     var itinerary = result.get(0);
     assertFalse(itinerary.isFlaggedForDeletion());
     assertEquals(List.of("WALK", "DRT", "WALK", "BUS"), shape(itinerary));
+  }
+
+  /** An access the access shifting estimated before RAPTOR: the car leg is already a DRT leg. */
+  static Itinerary drtAccess(
+    ShotlArrivalEstimateResponse beforeRaptor,
+    int start,
+    int busDeparture,
+    int busArrival
+  ) {
+    var itinerary = newItinerary(A, start)
+      .walk(60, C)
+      .drive(start + 60, start + 600, D)
+      .walk(60, B)
+      .bus(1, busDeparture, busArrival, F)
+      .build();
+    var legs = new ArrayList<Leg>();
+    for (var leg : itinerary.getLegs()) {
+      legs.add(
+        leg instanceof StreetLeg sl && sl.getMode().isInCar()
+          ? new DRTLeg(sl, beforeRaptor, 600)
+          : leg
+      );
+    }
+    itinerary.setLegs(legs);
+    return itinerary;
+  }
+
+  /** Origin A, walk, car, walk 120 s to stop B, bus at the given times. */
+  static Itinerary carAccessAt(int start, int busDeparture, int busArrival) {
+    return newItinerary(A, start)
+      .walk(60, C)
+      .drive(start + 60, start + 1200, D)
+      .walk(120, B)
+      .bus(1, busDeparture, busArrival, F)
+      .build();
+  }
+
+  /** Arrive by 09:00 with the 08:41 train: the access is asked by 08:41 - margin - walk (F2). */
+  @Test
+  void arriveByAsksTheAccessByItsLatestDropoffAndKeepsTheTrain() {
+    int margin = 60;
+    var request = request(time("09:00"), true, margin);
+    var service = new FakeService(item ->
+      estimate(epoch(time("08:15")), epoch(time("08:37")), 60, 120)
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(carAccessAt(time("08:00"), time("08:41"), time("08:58")))
+    );
+
+    assertEquals(1, service.asked.size());
+    var item = service.asked.get(0);
+    assertNull(item.pickupTime(), "an access timed to its train is asked by its dropoff");
+    assertEquals(newTime(time("08:41")).toInstant().minusSeconds(margin + 120), item.dropoffTime());
+    var itinerary = result.get(0);
+    assertFalse(itinerary.isFlaggedForDeletion());
+    assertEquals(List.of("WALK", "DRT", "WALK", "BUS"), shape(itinerary));
+    assertEquals(newTime(time("08:15")), drtLeg(itinerary).getStartTime());
+    assertEquals(newTime(time("08:41")), transitLeg(itinerary).getStartTime());
+  }
+
+  @Test
+  void aProviderDropoffLaterThanAskedRemovesTheItinerary() {
+    var request = request(time("09:00"), true, 60);
+    // asked by 08:38, the provider drops off at 08:39
+    var service = new FakeService(item ->
+      estimate(epoch(time("08:17")), epoch(time("08:39")), 60, 30)
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(carAccessAt(time("08:00"), time("08:41"), time("08:58")))
+    );
+
+    assertTrue(result.get(0).isFlaggedForDeletion());
+  }
+
+  /**
+   * Three RAPTOR itineraries with the same DRT access estimated at 07:30 and trains at 07:51,
+   * 08:01 and 08:11 give three access items, each by its own latest dropoff, in one batch, and
+   * three DRT rides timed to their trains (F4).
+   */
+  @Test
+  void eachItineraryGetsItsOwnDrtRideTimedToItsTrain() {
+    var request = request(time("07:30"), false, 0);
+    var beforeRaptor = estimate(epoch(time("07:35")), epoch(time("07:45")), 0, 60);
+    var service = new FakeService(item ->
+      estimate(
+        item.dropoffTime().getEpochSecond() - 600,
+        item.dropoffTime().getEpochSecond(),
+        0,
+        60
+      )
+    );
+    var trains = List.of(time("07:51"), time("08:01"), time("08:11"));
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      trains.stream().map(t -> drtAccess(beforeRaptor, time("07:30"), t, t + 900)).toList()
+    );
+
+    assertEquals(1, service.batches, "one decoration batch");
+    assertEquals(
+      trains.stream().map(t -> newTime(t).toInstant().minusSeconds(60)).toList(),
+      service.asked.stream().map(DrtEstimateItem::dropoffTime).toList()
+    );
+    for (int k = 0; k < trains.size(); k++) {
+      var itinerary = result.get(k);
+      assertFalse(itinerary.isFlaggedForDeletion());
+      var drt = drtLeg(itinerary);
+      assertEquals(newTime(trains.get(k) - 60), drt.getEndTime(), "drops off for its own train");
+      assertEquals(newTime(trains.get(k)), transitLeg(itinerary).getStartTime());
+    }
+  }
+
+  /**
+   * Leave at 07:30: when the vehicle can make the train only if the passenger leaves before
+   * 07:30, the itinerary keeps the estimate at the requested time, which connects.
+   */
+  @Test
+  void leaveAtNeverLeavesBeforeTheRequestedTime() {
+    var request = request(time("07:30"), false, 0);
+    var beforeRaptor = estimate(epoch(time("07:35")), epoch(time("07:45")), 120, 60);
+    // re-timed: pickup 07:28 after a 120 s walk, so the passenger would leave at 07:26
+    var service = new FakeService(item ->
+      estimate(epoch(time("07:28")), epoch(time("07:38")), 120, 60)
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(drtAccess(beforeRaptor, time("07:30"), time("07:51"), time("08:10")))
+    );
+
+    var itinerary = result.get(0);
+    assertFalse(itinerary.isFlaggedForDeletion());
+    assertEquals(newTime(time("07:35")), drtLeg(itinerary).getStartTime());
+    assertEquals(newTime(time("07:33")), itinerary.startTime(), "leaves at 07:33");
+  }
+
+  @Test
+  void anAccessWithoutAnEstimateBeforeRaptorOrByItsDropoffRemovesTheItinerary() {
+    var request = request(time("09:00"), true, 0);
+    var service = new FakeService(item -> null);
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(carAccessAt(time("08:00"), time("08:41"), time("08:58")))
+    );
+
+    assertTrue(result.get(0).isFlaggedForDeletion());
   }
 }

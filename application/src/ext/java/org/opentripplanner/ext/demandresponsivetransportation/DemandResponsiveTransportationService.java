@@ -50,8 +50,32 @@ public interface DemandResponsiveTransportationService {
   );
 
   /**
+   * The estimate of a leg asked by its latest desired dropoff time instead of a pickup time (a
+   * DRT access timed to its train). Same parameters as {@link #arrivalTimes} otherwise. The
+   * default has none: a provider that cannot place a ride by its dropoff time answers null.
+   */
+  default ShotlArrivalEstimateResponse arrivalTimesByDropoff(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    return null;
+  }
+
+  /**
    * Estimates the legs of one routing phase (every access leg, or every egress leg) that share
-   * everything but their places and pickup time. Answers one response per item, in order, with
+   * everything but their places and their pickup or dropoff time. Answers one response per item, in order, with
    * null where a leg has no estimate.
    * <p>
    * The default asks for each leg on its own, concurrently on the DRT I/O pool, which is what the
@@ -78,23 +102,40 @@ public interface DemandResponsiveTransportationService {
       .map(item ->
         CompletableFuture.supplyAsync(
           () ->
-            arrivalTimes(
-              paxAppId,
-              areaId,
-              userId,
-              rideType,
-              item.from(),
-              item.to(),
-              regularPassengers,
-              wheelchairPassengers,
-              item.pickupTime(),
-              context,
-              passengerFareType,
-              pickupShift,
-              acceptLanguage,
-              requestId,
-              areaTimezone
-            ),
+            item.byDropoffTime()
+              ? arrivalTimesByDropoff(
+                paxAppId,
+                areaId,
+                userId,
+                rideType,
+                item.from(),
+                item.to(),
+                regularPassengers,
+                wheelchairPassengers,
+                item.dropoffTime(),
+                context,
+                passengerFareType,
+                acceptLanguage,
+                requestId,
+                areaTimezone
+              )
+              : arrivalTimes(
+                paxAppId,
+                areaId,
+                userId,
+                rideType,
+                item.from(),
+                item.to(),
+                regularPassengers,
+                wheelchairPassengers,
+                item.pickupTime(),
+                context,
+                passengerFareType,
+                pickupShift,
+                acceptLanguage,
+                requestId,
+                areaTimezone
+              ),
           io
         )
       )

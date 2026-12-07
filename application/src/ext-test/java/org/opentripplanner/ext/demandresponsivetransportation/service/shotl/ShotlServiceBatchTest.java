@@ -200,6 +200,35 @@ class ShotlServiceBatchTest {
   }
 
   @Test
+  void asksAnAccessTimedToItsTrainByItsDropoffTime() throws IOException {
+    var service = start(200, "{\"success\":true,\"data\":{\"results\":[]}}");
+    var from = new WgsCoordinate(41.38, 2.17);
+    var to = new WgsCoordinate(41.40, 2.18);
+
+    service.arrivalTimesBatch(
+      "app-1",
+      "area-1",
+      "user-1",
+      "RIDE_NOW",
+      1,
+      0,
+      DrtRequestContext.LEG_DECORATING,
+      List.of(),
+      true,
+      "es",
+      null,
+      null,
+      List.of(DrtEstimateItem.byDropoff(from, to, AT), new DrtEstimateItem(from, to, AT))
+    );
+
+    var items = lastBatch.get().get("items");
+    assertEquals(AT.getEpochSecond(), items.get(0).get("desired_dropoff_time").asLong());
+    assertFalse(items.get(0).has("desired_pickup_time"), "never both times on one item");
+    assertEquals(AT.getEpochSecond(), items.get(1).get("desired_pickup_time").asLong());
+    assertFalse(items.get(1).has("desired_dropoff_time"));
+  }
+
+  @Test
   void fallsBackToSingleCallsWhenRidesHasNoBatchRoute() throws IOException {
     var service = start(404, "{\"error\":\"not found\"}");
 

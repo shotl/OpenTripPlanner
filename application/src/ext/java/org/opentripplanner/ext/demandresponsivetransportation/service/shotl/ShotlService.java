@@ -89,6 +89,79 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
     String requestId,
     String areaTimezone
   ) {
+    return query(
+      paxAppId,
+      areaId,
+      userId,
+      rideType,
+      fromCoordinate,
+      toCoordinate,
+      regularPassengers,
+      wheelchairPassengers,
+      desiredPickupTime,
+      null,
+      context,
+      passengerFareType,
+      acceptLanguage,
+      requestId,
+      areaTimezone
+    );
+  }
+
+  @Override
+  protected ShotlArrivalEstimateResponse queryArrivalTimesByDropoff(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    return query(
+      paxAppId,
+      areaId,
+      userId,
+      rideType,
+      fromCoordinate,
+      toCoordinate,
+      regularPassengers,
+      wheelchairPassengers,
+      null,
+      desiredDropoffTime,
+      context,
+      passengerFareType,
+      acceptLanguage,
+      requestId,
+      areaTimezone
+    );
+  }
+
+  /** One estimate from the single route, by its desired pickup time or its dropoff time. */
+  private ShotlArrivalEstimateResponse query(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredPickupTime,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
     var uri = UriBuilder.fromUri(timeEstimateUri).build();
 
     // Create the request body
@@ -115,7 +188,7 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
       dropoffLocation,
       passengers,
       desiredPickupTime != null ? desiredPickupTime.getEpochSecond() : null,
-      null // desiredDropoffTime not provided in current interface
+      desiredDropoffTime != null ? desiredDropoffTime.getEpochSecond() : null
     );
 
     // Always send pickup_shift=true for access/egress and leg decoration requests
@@ -135,7 +208,7 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
 
     LOG.debug(
       "[DRT] API REQUEST | context={} | url={} | areaId={} | userId={} | rideType={} | " +
-      "from=({},{}) | to=({},{}) | passengers=(regular={}, wheelchair={}) | pickupTime={}",
+      "from=({},{}) | to=({},{}) | passengers=(regular={}, wheelchair={}) | pickupTime={} | dropoffTime={}",
       context,
       uri,
       areaId,
@@ -147,7 +220,8 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
       toCoordinate.longitude(),
       regularPassengers,
       wheelchairPassengers,
-      desiredPickupTime
+      desiredPickupTime,
+      desiredDropoffTime
     );
 
     LOG.debug("[DRT] API REQUEST BODY | context={} | body={}", context, jsonBody);
@@ -359,7 +433,11 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
         .putObject("desired_dropoff_location")
         .put("latitude", item.to().latitude())
         .put("longitude", item.to().longitude());
-      if (item.pickupTime() != null) {
+      // An access timed to its train is asked by its latest dropoff time, any other leg by its
+      // pickup time; rides accepts exactly one of the two per item.
+      if (item.dropoffTime() != null) {
+        node.put("desired_dropoff_time", item.dropoffTime().getEpochSecond());
+      } else if (item.pickupTime() != null) {
         node.put("desired_pickup_time", item.pickupTime().getEpochSecond());
       }
     }
