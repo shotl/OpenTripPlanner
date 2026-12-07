@@ -541,11 +541,22 @@ When the direct mode is DRT (`modes.direct: [DRT]`), the router also produces do
 
 1. **Direct street router** runs A* with CAR mode from origin to destination
 2. **Before the filter chain**, `shiftDirectDrtItineraries()` processes each direct itinerary:
-   - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`
+   - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`:
+     - **leave-at**: by pickup at the requested time (the passenger waits at the pickup point until the vehicle comes);
+     - **arrive-by**: by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing (§6): the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
    - Creates a DRTLeg with real times and computed generalized cost
    - Calculates cost delta (new DRT cost - old A* cost) and updates itinerary cost
    - Fixes temporal overlaps in the timeline
 3. **Walk search** also runs to provide a walk-only baseline
+4. **The real-answer check (F3)** in `DecorateWithDRT` keeps or drops the arrive-by direct trip. The final legs (§6) take the walk from the provider, so the trip ends at drop-off + `dropoff_walking_seconds`. If that is after the requested time (the provider's own walk is longer than OTP's street walk), the trip is removed with `drt-arrives-late`. Arrive-by gets a working direct trip, and the trip never ends late: the provider is asked to drop off in time, and the check removes any trip that still ends late.
+
+```
+Example (arrive-by 19:00, OTP: walk 1 min, car 18:40-18:58, walk 2 min):
+  asked: latest drop-off 18:58 (19:00 - 2 min street walk)
+  answer: pickup 18:43 (walk 90 s), drop-off 18:57, walk from drop-off 30 s
+  -> leave 18:41:30, arrive 18:57:30: kept
+  answer: drop-off 18:58, walk from drop-off 240 s -> arrive 19:02: removed (drt-arrives-late)
+```
 
 ### Why Direct Shift Happens Before Filtering
 
@@ -676,7 +687,7 @@ Access shifting and leg decoration ask for their legs in batches (`POST {baseUrl
 | `ACCESS_SHIFTING` | Pre-Raptor, for access legs (leave-at) | Access duration and cost for RAPTOR (§4) |
 | `EGRESS_SHIFTING` | Pre-Raptor, for egress legs | (Currently unused; egress handled in decoration) |
 | `LEG_DECORATING` | Post-Raptor, in DecorateWithDRT filter | Re-time accesses to their trains, estimate egresses (§6) |
-| `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data |
+| `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data: by pickup at the requested time (leave-at), by latest drop-off (arrive-by, §7) |
 
 ### Request id, area time zone and journey availability
 
