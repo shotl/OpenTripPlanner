@@ -216,8 +216,11 @@ class RoutingWorkerDirectDrtTest {
     assertEquals(drt.getStartTime(), legs.get(0).getEndTime());
     assertEquals(drt.getEndTime(), legs.get(2).getStartTime());
     assertEquals(newTime(time("19:00")), shifted.endTime());
-    // No wait in arrive-by: walks 90 s x 2.0, ride 900 s x 1.0; the A* car leg cost is replaced.
+    // No wait in arrive-by: walks 90 s x 2.0, ride 900 s x 1.0.
     assertEquals(1080, drt.getGeneralizedCost());
+    // The DRT leg's cost replaces the car leg and the street walks next to it (the provider's
+    // walks are the whole walks), so the itinerary costs what the DRT leg costs.
+    assertEquals(1080, shifted.getGeneralizedCost());
   }
 
   @Test
@@ -285,20 +288,32 @@ class RoutingWorkerDirectDrtTest {
   }
 
   @Test
-  void leaveAtStillAsksTheDirectRideByPickupAtTheRequestedTime() {
-    var service = new FakeService(pickup ->
-      estimate(pickup.getEpochSecond() + 300, pickup.getEpochSecond() + 1200, 60, 60)
-    );
-    var itinerary = newItinerary(A, time("18:00"))
+  void leaveAtWithoutAnAnswerOrItsTimesDiscardsTheItineraryWithoutFailing() {
+    var none = new FakeService(pickup -> null);
+    var noTimes = new FakeService(pickup -> withoutTimes());
+
+    assertNull(shift(request(time("18:00"), false), leaveAt1800(), none));
+    assertNull(shift(request(time("18:00"), false), leaveAt1800(), noTimes));
+  }
+
+  /** The direct street search's answer for a leave-at at 18:00: drive, walk 120 s to B. */
+  static Itinerary leaveAt1800() {
+    return newItinerary(A, time("18:00"))
       .drive(time("18:00"), time("18:20"), D)
       .walk(120, B)
       .build();
+  }
 
-    var shifted = shift(request(time("18:00"), false), itinerary, service);
+  @Test
+  void leaveAtAsksTheDirectRideByPickupAtTheRequestedTime() {
+    var service = new FakeService(pickup ->
+      estimate(pickup.getEpochSecond() + 300, pickup.getEpochSecond() + 1200, 60, 60)
+    );
+    var shifted = shift(request(time("18:00"), false), leaveAt1800(), service);
 
     assertEquals(List.of("pickup@" + epoch(time("18:00"))), service.asked);
-    // The car leg's own endpoints, as before.
-    assertEquals(List.of(List.of(A.coordinate, D.coordinate)), service.endpoints);
+    // From the itinerary's origin to its destination, as in arrive-by.
+    assertEquals(List.of(List.of(A.coordinate, B.coordinate)), service.endpoints);
     var drt = drtLeg(shifted);
     assertEquals(newTime(time("18:00")), drt.getStartTime());
     // 18:05 pickup, reached at 18:01 after the 60 s walk: 240 s wait.
@@ -306,5 +321,7 @@ class RoutingWorkerDirectDrtTest {
     assertEquals(newTime(time("18:21")), drt.getEndTime());
     List<Leg> legs = shifted.getLegs();
     assertEquals(drt.getEndTime(), legs.get(1).getStartTime());
+    // walks 120 s x 2.0 + wait 240 s x 1.0 + ride 900 s x 1.0, replacing the car leg and the walk
+    assertEquals(1380, shifted.getGeneralizedCost());
   }
 }

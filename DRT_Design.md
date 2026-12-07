@@ -541,11 +541,12 @@ When the direct mode is DRT (`modes.direct: [DRT]`), the router also produces do
 
 1. **Direct street router** runs A* with CAR mode from origin to destination
 2. **Before the filter chain**, `shiftDirectDrtItineraries()` processes each direct itinerary:
-   - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`:
+   - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`, in both modes **from the itinerary's origin to its destination**, as the access re-timing asks (§6, F2). The provider's walks are then the whole walks the final legs show:
      - **leave-at**: by pickup at the requested time (the passenger waits at the pickup point until the vehicle comes);
-     - **arrive-by**: as the access re-timing asks (§6, F2), from the itinerary's origin to its destination, so the provider's walks are the whole walks the final legs show. It asks by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing: the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
+     - **arrive-by**: by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing: the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
+   - An answer without a pickup or drop-off time is no answer: that direct itinerary is discarded (no times are invented) and the rest of the search goes on
    - Creates a DRTLeg with real times and computed generalized cost
-   - Calculates cost delta (new DRT cost - old A* cost) and updates itinerary cost
+   - Calculates cost delta (new DRT cost - the A* car leg and the street walks next to it, which the provider's walks replace) and updates itinerary cost
    - Fixes temporal overlaps in the timeline
 3. **Walk search** also runs to provide a walk-only baseline
 4. **The real-answer check (F3)** in `DecorateWithDRT` keeps or drops the arrive-by direct trip. The final legs (§6) take the walk from the provider, so the trip ends at drop-off + `dropoff_walking_seconds`. If that is after the requested time, the trip is removed with `drt-arrives-late`. This happens when the drop-off is later than asked, or when the provider's own walk is longer than OTP's street walk was. A trip that is offered arrives by the requested time.
@@ -687,7 +688,7 @@ Access shifting and leg decoration ask for their legs in batches (`POST {baseUrl
 | `ACCESS_SHIFTING` | Pre-Raptor, for access legs (leave-at) | Access duration and cost for RAPTOR (§4) |
 | `EGRESS_SHIFTING` | Pre-Raptor, for egress legs | (Currently unused; egress handled in decoration) |
 | `LEG_DECORATING` | Post-Raptor, in DecorateWithDRT filter | Re-time accesses to their trains, estimate egresses (§6) |
-| `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data: by pickup at the requested time (leave-at), by latest drop-off (arrive-by, §7) |
+| `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data, origin to destination: by pickup at the requested time (leave-at), by latest drop-off (arrive-by, §7) |
 
 ### Request id, area time zone and journey availability
 
