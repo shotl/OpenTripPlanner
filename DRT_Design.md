@@ -46,7 +46,8 @@ GraphQL Request (with drt: DRTInput, modes: DRT)
         |
         v
 +---------------------------+
-| Phase 2: Access Estimate  |   Calls Shotl API for ACCESS legs (leave-at only)
+| Phase 2: Access Estimate  |   Calls Shotl API for ACCESS legs (leave-at: by
+|                           |   pickup; arrive-by: by drop-off, late = dropped)
 | (Pre-Raptor)              |   Access duration = walk + wait + ride + walk
 |                           |   + margin - transfer slack (no departure shift)
 +---------------------------+
@@ -413,7 +414,9 @@ twice. `DemandResponsiveTransportationAccessAdapterTest` pins this against RAPTO
 
 ### Arrive-By Mode
 
-The pre-RAPTOR estimate is **skipped** for "arrive by" searches (`request.arriveBy() == true`): RAPTOR uses the car street time. Every access is then asked by its latest drop-off in the decoration (§6), so arrive-by with a DRT access answers (F2). Egress decoration runs in all modes.
+In "arrive by" searches (`request.arriveBy() == true`) each station is asked by its **latest drop-off**, the requested arrival time (`desired_dropoff_time`, one batch). That is a safe upper bound: every train RAPTOR can choose departs before it. A station the provider answers with a later drop-off, or refuses, is dropped, so RAPTOR chooses only among stations the provider can serve. A station it serves gets walk to the pickup + ride + walk to the platform + `accessBufferSeconds` as its duration, with no wait (the passenger leaves in time for the pickup). The decoration (§6) then asks each chosen access again by its own train's latest drop-off. Egress decoration runs in all modes.
+
+Before this (verification of 2026-12-07, bug 1) arrive-by skipped the estimate and RAPTOR chose stations on the car street time alone. When the provider could not serve the station fastest by car in time, the decoration removed every DRT itinerary and the stations it could serve had never been candidates: Vallvidrera · Biblioteca → Plaça de Catalunya, arrive by 08:09, gave 32 itineraries via Vall d'Hebron, all removed, and a walk.
 
 ---
 
@@ -475,12 +478,12 @@ Itineraries with no DRT leg and no car leg (walk, transit with walk access) are 
    - **Other** car legs: asked at `request.dateTime()`.
 2. **Fetch** every distinct estimate in **one batch** (`desired_dropoff_time` for access items, `desired_pickup_time` for the others, §8).
 3. **Apply** the estimates to each itinerary, without further I/O:
-   - **Access:** the re-timed estimate serves when its drop-off is not later than asked, its own walk to the platform plus the margin still makes the train (the walk in the ask was a guess), and, in leave-at, the passenger does not leave (pickup − walk to pickup) before the requested time. Otherwise, in leave-at, the before-RAPTOR estimate (pickup at the requested time) is kept if it still connects; else the itinerary is removed (`no-drt-available`).
+   - **Access:** the re-timed estimate serves when its drop-off is not later than asked, its own walk to the platform plus the margin still makes the train (the walk in the ask was a guess), and, in leave-at, the passenger does not leave (pickup − walk to pickup) before the requested time. Otherwise the before-RAPTOR estimate (leave-at: pickup at the requested time; arrive-by: drop-off by the requested time) is kept if it still connects; else the itinerary is removed (`no-drt-available`).
    - **Egress / other:** no estimate removes the itinerary.
    - Fix temporal overlaps (§11), add the cost delta (new DRT cost − old car leg cost − the cost of the street walks next to it, which the final legs replace by the provider's walks, so each walk is counted once; for a before-RAPTOR access, whose walks were already the provider's: its old cost and wait before the pickup), then build the **final legs** (below).
    - **Arrive-by:** an itinerary that ends after the requested time is removed with the tag `drt-arrives-late` (F3), before ranking and cropping.
 
-**The walk to the platform** is not known before the estimate. It is the before-RAPTOR estimate's `dropoff_walking_seconds` for the same station (leave-at), else the street walk between the car leg and the first transit leg. When the answer's own walk is longer than the guess and misses the train, leave-at keeps the before-RAPTOR estimate if it connects; otherwise (and always in arrive-by) the itinerary is removed rather than offering a missed train.
+**The walk to the platform** is not known before the estimate. It is the before-RAPTOR estimate's `dropoff_walking_seconds` for the same station, else the street walk between the car leg and the first transit leg. When the re-timed answer does not serve the itinerary, the before-RAPTOR estimate (leave-at: pickup at the requested time; arrive-by: drop-off by the requested time) is kept if it connects with the real times and, in arrive-by, still ends by the requested time; otherwise the itinerary is removed rather than offering a missed train.
 
 ```
 Example - arrive by 09:00, train at 08:41, margin 60 s, walk to the platform 120 s:
@@ -498,7 +501,7 @@ Example - leave at 07:30, the same DRT access and trains at 07:51, 08:01, 08:11:
 ### Accepted approximation (F4)
 
 RAPTOR still ranks every departure with the access duration estimated at the requested time
-(leave-at), or the car street time (arrive-by): an itinerary whose re-timed ride is shorter or
+(leave-at), or by drop-off at the requested arrival (arrive-by): an itinerary whose re-timed ride is shorter or
 longer than that is ranked before the decoration with the requested-time duration. The decoration
 then fixes its times and cost, and OTP's filters work on the real ones. The time between the
 requested time and leaving for a later train is not counted as waiting (as for a later
@@ -686,7 +689,7 @@ Access shifting and leg decoration ask for their legs in batches (`POST {baseUrl
 
 | Context | When | Purpose |
 |---------|------|---------|
-| `ACCESS_SHIFTING` | Pre-Raptor, for access legs (leave-at) | Access duration and cost for RAPTOR (§4) |
+| `ACCESS_SHIFTING` | Pre-Raptor, for access legs (leave-at by pickup, arrive-by by drop-off) | Access duration and cost for RAPTOR (§4) |
 | `EGRESS_SHIFTING` | Pre-Raptor, for egress legs | (Currently unused; egress handled in decoration) |
 | `LEG_DECORATING` | Post-Raptor, in DecorateWithDRT filter | Re-time accesses to their trains, estimate egresses (§6) |
 | `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data, origin to destination: by pickup at the requested time (leave-at), by latest drop-off (arrive-by, §7) |
@@ -1294,7 +1297,7 @@ Phase 2 - Access Shifting:
 | File | Purpose |
 |------|---------|
 | `ext/demandresponsivetransportation/DecorateWithDRT.java` | Post-Raptor filter: decorates egress/direct car legs with Shotl data |
-| `ext/demandresponsivetransportation/DemandResponsiveTransportationAccessShifter.java` | Pre-Raptor: estimates each DRT access (leave-at) for RAPTOR's duration and cost |
+| `ext/demandresponsivetransportation/DemandResponsiveTransportationAccessShifter.java` | Pre-Raptor: estimates each DRT access (leave-at by pickup, arrive-by by drop-off, late ones dropped) for RAPTOR's duration and cost |
 | `ext/demandresponsivetransportation/DemandResponsiveTransportationAccessAdapter.java` | Wraps access/egress with real DRT timing and cost data |
 | `ext/demandresponsivetransportation/DemandResponsiveTransportationService.java` | Service interface for DRT providers |
 | `ext/demandresponsivetransportation/CachingDemandResponsiveTransportationService.java` | Base class with error handling and logging |

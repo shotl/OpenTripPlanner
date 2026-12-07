@@ -321,6 +321,64 @@ class DecorateWithDRTTest {
     assertEquals(newTime(time("07:33")), itinerary.startTime(), "leaves at 07:33");
   }
 
+  /**
+   * Arrive by 09:00: the access shifting estimated the station by drop-off at 09:00 (08:40-08:52,
+   * walk to the platform 90 s). After RAPTOR the access is asked again for its 08:41 train, by
+   * 08:41 - margin - that walk, and the ride timed to the train replaces it.
+   */
+  @Test
+  void anArriveByAccessEstimatedBeforeRaptorIsTimedToItsTrain() {
+    int margin = 60;
+    var request = request(time("09:00"), true, margin);
+    var beforeRaptor = estimate(epoch(time("08:40")), epoch(time("08:52")), 60, 90);
+    var service = new FakeService(item ->
+      estimate(
+        item.dropoffTime().getEpochSecond() - 720,
+        item.dropoffTime().getEpochSecond(),
+        60,
+        90
+      )
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(drtAccess(beforeRaptor, time("08:00"), time("08:41"), time("08:58")))
+    );
+
+    assertEquals(1, service.asked.size());
+    var latestDropoff = newTime(time("08:41")).toInstant().minusSeconds(margin + 90);
+    assertEquals(latestDropoff, service.asked.get(0).dropoffTime());
+    var itinerary = result.get(0);
+    assertFalse(itinerary.isFlaggedForDeletion());
+    assertEquals(latestDropoff, drtLeg(itinerary).getEndTime().toInstant());
+    assertEquals(newTime(time("08:41")), transitLeg(itinerary).getStartTime());
+    assertTrue(itinerary.endTime().toInstant().compareTo(request.dateTime()) <= 0);
+  }
+
+  /**
+   * Arrive by 09:00: asked for the 08:41 train, the provider drops off later than asked. The ride
+   * the access shifting got by drop-off at 09:00 (08:20-08:30) still makes the 08:41, so it is
+   * kept, as leave-at keeps its estimate at the requested time; one that does not connect goes.
+   */
+  @Test
+  void anArriveByAccessKeepsItsEstimateBeforeRaptorOnlyWhenItConnects() {
+    var request = request(time("09:00"), true, 60);
+    var late = new FakeService(item -> estimate(epoch(time("08:30")), epoch(time("08:45")), 60, 90)
+    );
+    var connects = estimate(epoch(time("08:20")), epoch(time("08:30")), 60, 90);
+    var misses = estimate(epoch(time("08:30")), epoch(time("08:40")), 60, 90);
+
+    var result = new DecorateWithDRT(List.of(late), request).filter(
+      List.of(
+        drtAccess(connects, time("08:00"), time("08:41"), time("08:58")),
+        drtAccess(misses, time("08:00"), time("08:41"), time("08:58"))
+      )
+    );
+
+    assertFalse(result.get(0).isFlaggedForDeletion());
+    assertEquals(newTime(time("08:30")), drtLeg(result.get(0)).getEndTime());
+    assertTrue(result.get(1).isFlaggedForDeletion());
+  }
+
   @Test
   void anAccessWithoutAnEstimateBeforeRaptorOrByItsDropoffRemovesTheItinerary() {
     var request = request(time("09:00"), true, 0);
