@@ -27,24 +27,34 @@ public class DRTInputType {
       .description(
         "How far OTP looks for transit stops from the origin and to the destination when the " +
         "access and egress mode is DRT, for this request. A field left out keeps the server's " +
-        "configuration or OTP's default."
+        "configuration or OTP's default. A value can lower the server's limit for its mode but " +
+        "never raise it: a value above the limit, a negative duration or a stop count below 1 " +
+        "is rejected with an error."
       )
       .field(f ->
         f
           .name("maxWalkDuration")
-          .description("The longest walk to or from a stop (the WALK access/egress limit).")
+          .description(
+            "The longest walk to or from a stop (the WALK access/egress limit). At most the " +
+            "server's limit for WALK."
+          )
           .type(TransmodelScalars.DURATION_SCALAR)
       )
       .field(f ->
         f
           .name("maxDrtDuration")
-          .description("The longest DRT drive to or from a stop (the DRT access/egress limit).")
+          .description(
+            "The longest DRT drive to or from a stop (the DRT access/egress limit). At most the " +
+            "server's limit for DRT."
+          )
           .type(TransmodelScalars.DURATION_SCALAR)
       )
       .field(f ->
         f
           .name("maxDrtStopCount")
-          .description("The most stops a DRT access or egress reaches.")
+          .description(
+            "The most stops a DRT access or egress reaches. From 1 to the server's limit for DRT."
+          )
           .type(Scalars.GraphQLInt)
       )
       .build();

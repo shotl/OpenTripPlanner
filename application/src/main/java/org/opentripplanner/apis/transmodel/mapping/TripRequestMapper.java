@@ -18,6 +18,7 @@ import org.opentripplanner.apis.transmodel.support.GqlUtil;
 import org.opentripplanner.routing.api.request.DemandResponsiveExtData;
 import org.opentripplanner.routing.api.request.Passengers;
 import org.opentripplanner.routing.api.request.RouteRequest;
+import org.opentripplanner.routing.api.request.preference.AccessEgressPreferences;
 import org.opentripplanner.standalone.api.OtpServerRequestContext;
 import org.opentripplanner.transit.model.framework.FeedScopedId;
 
@@ -30,6 +31,8 @@ public class TripRequestMapper {
     TransmodelRequestContext context = environment.getContext();
     OtpServerRequestContext serverContext = context.getServerContext();
     RouteRequest request = serverContext.defaultRouteRequest();
+    // the server's limits, before this request changes them
+    var configuredAccessEgress = request.preferences().street().accessEgress();
 
     DataFetcherDecorator callWith = new DataFetcherDecorator(environment);
 
@@ -106,18 +109,26 @@ public class TripRequestMapper {
     );
 
     if (GqlUtil.hasArgument(environment, "drt")) {
-      setDrtInput(request, environment.getArgument("drt"));
+      setDrtInput(request, configuredAccessEgress, environment.getArgument("drt"));
     }
 
     return request;
   }
 
   @SuppressWarnings("unchecked")
-  private static void setDrtInput(RouteRequest request, Map<String, Object> drtInput) {
+  private static void setDrtInput(
+    RouteRequest request,
+    AccessEgressPreferences configuredAccessEgress,
+    Map<String, Object> drtInput
+  ) {
     if (drtInput == null) {
       return;
     }
-    DrtAccessEgressMapper.map(request, (Map<String, Object>) drtInput.get("accessEgress"));
+    DrtAccessEgressMapper.map(
+      request,
+      configuredAccessEgress,
+      (Map<String, Object>) drtInput.get("accessEgress")
+    );
 
     String paxAppId = (String) drtInput.get("paxAppId");
     String userId = (String) drtInput.get("userId");

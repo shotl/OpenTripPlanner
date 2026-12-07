@@ -2,6 +2,7 @@ package org.opentripplanner.apis.gtfs.mapping.routerequest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.opentripplanner.apis.gtfs.mapping.routerequest.RouteRequestMapperTest.createArgsCopy;
 import static org.opentripplanner.apis.gtfs.mapping.routerequest.RouteRequestMapperTest.executionContext;
 
@@ -146,5 +147,61 @@ class RouteRequestMapperIntermodalInputsTest {
       accessEgress.maxStopCountLimit().limitForMode(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION)
     );
     assertEquals(DEFAULT_ACCESS_EGRESS, accessEgress(Map.of()));
+  }
+
+  /** OTP's rule: a request can lower the server's limit for the mode, never raise it. */
+  @Test
+  void aDrtReachLimitAtTheServersLimitIsAccepted() {
+    var walk = DEFAULT_ACCESS_EGRESS.maxDuration().valueOf(StreetMode.WALK);
+    var drt = DEFAULT_ACCESS_EGRESS.maxDuration()
+      .valueOf(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION);
+    int stops = DEFAULT_ACCESS_EGRESS.maxStopCountLimit()
+      .limitForMode(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION);
+
+    var accessEgress = accessEgress(
+      Map.of("maxWalkDuration", walk, "maxDrtDuration", drt, "maxDrtStopCount", stops)
+    );
+
+    assertEquals(walk, accessEgress.maxDuration().valueOf(StreetMode.WALK));
+    assertEquals(
+      stops,
+      accessEgress.maxStopCountLimit().limitForMode(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION)
+    );
+  }
+
+  @Test
+  void aDrtReachLimitAboveTheServersLimitIsRejected() {
+    var walk = DEFAULT_ACCESS_EGRESS.maxDuration().valueOf(StreetMode.WALK);
+    var drt = DEFAULT_ACCESS_EGRESS.maxDuration()
+      .valueOf(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION);
+    int stops = DEFAULT_ACCESS_EGRESS.maxStopCountLimit()
+      .limitForMode(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION);
+
+    assertThrows(IllegalArgumentException.class, () ->
+      accessEgress(Map.of("maxWalkDuration", walk.plusSeconds(1)))
+    );
+    assertThrows(IllegalArgumentException.class, () ->
+      accessEgress(Map.of("maxDrtDuration", drt.plusMinutes(1)))
+    );
+    assertThrows(IllegalArgumentException.class, () ->
+      accessEgress(Map.of("maxDrtStopCount", stops + 1))
+    );
+  }
+
+  @Test
+  void aNegativeDurationOrAStopCountBelowOneIsRejected() {
+    assertThrows(IllegalArgumentException.class, () ->
+      accessEgress(Map.of("maxWalkDuration", Duration.ofMinutes(-1)))
+    );
+    assertThrows(IllegalArgumentException.class, () ->
+      accessEgress(Map.of("maxDrtDuration", Duration.ofSeconds(-1)))
+    );
+    assertThrows(IllegalArgumentException.class, () -> accessEgress(Map.of("maxDrtStopCount", 0)));
+    assertThrows(IllegalArgumentException.class, () -> accessEgress(Map.of("maxDrtStopCount", -5)));
+    assertEquals(
+      Duration.ZERO,
+      accessEgress(Map.of("maxWalkDuration", Duration.ZERO)).maxDuration().valueOf(StreetMode.WALK),
+      "zero is a valid duration"
+    );
   }
 }

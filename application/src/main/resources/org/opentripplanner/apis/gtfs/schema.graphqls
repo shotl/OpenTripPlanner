@@ -4148,21 +4148,30 @@ input CyclingOptimizationInput @oneOf {
 How far OTP looks for transit stops from the origin and to the destination when the access and
 egress mode is DRT, for this request. Every field is optional: one left out keeps the server's
 configuration (`routingDefaults.accessEgress` in router-config) or OTP's default.
+
+A value can lower the server's limit for its mode but never raise it: a value above the limit,
+a negative duration or a stop count below 1 is rejected with an error.
 """
 input DRTAccessEgressInput {
   """
   The longest Shotl drive to or from a stop: `accessEgress.maxDuration` for the
-  `DEMAND_RESPONSIVE_TRANSPORTATION` street mode.
+  `DEMAND_RESPONSIVE_TRANSPORTATION` street mode. At most the server's
+  `routingDefaults.accessEgress.maxDurationForMode` for that mode (else its `maxDuration`, OTP's
+  default 45 minutes); zero or more.
   """
   maxDrtDuration: Duration
   """
   The most stops a DRT access or egress reaches: `accessEgress.maxStopCount` for the
-  `DEMAND_RESPONSIVE_TRANSPORTATION` street mode.
+  `DEMAND_RESPONSIVE_TRANSPORTATION` street mode. From 1 to the server's
+  `routingDefaults.accessEgress.maxStopCountForMode` for that mode (else its `maxStopCount`, OTP's
+  default 500).
   """
   maxDrtStopCount: Int
   """
   The longest walk to or from a stop: `accessEgress.maxDuration` for the `WALK` street mode, which
-  also bounds the walk-only access and egress of a DRT search.
+  also bounds the walk-only access and egress of a DRT search. At most the server's
+  `routingDefaults.accessEgress.maxDurationForMode` for `WALK` (else its `maxDuration`, OTP's
+  default 45 minutes); zero or more.
   """
   maxWalkDuration: Duration
 }

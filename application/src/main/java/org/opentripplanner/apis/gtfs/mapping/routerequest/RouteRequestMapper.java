@@ -23,6 +23,7 @@ import org.opentripplanner.routing.api.request.PassengerFareType;
 import org.opentripplanner.routing.api.request.Passengers;
 import org.opentripplanner.routing.api.request.RouteRequest;
 import org.opentripplanner.routing.api.request.framework.CostLinearFunction;
+import org.opentripplanner.routing.api.request.preference.AccessEgressPreferences;
 import org.opentripplanner.routing.api.request.preference.ItineraryFilterPreferences;
 import org.opentripplanner.routing.api.request.preference.RoutingPreferences;
 import org.opentripplanner.transit.model.framework.FeedScopedId;
@@ -39,6 +40,8 @@ public class RouteRequestMapper {
     GraphQLRequestContext context
   ) {
     RouteRequest request = context.defaultRouteRequest();
+    // the server's limits, before this request changes them
+    var configuredAccessEgress = request.preferences().street().accessEgress();
     var args = new GraphQLTypes.GraphQLQueryTypePlanConnectionArgs(environment.getArguments());
     var dateTime = args.getGraphQLDateTime();
     if (dateTime.getGraphQLEarliestDeparture() != null) {
@@ -81,6 +84,7 @@ public class RouteRequestMapper {
 
     setDrtInput(
       request,
+      configuredAccessEgress,
       args.getGraphQLDrt(),
       drtRequestId(environment),
       drtAreaTimezone(environment)
@@ -261,6 +265,7 @@ public class RouteRequestMapper {
 
   private static void setDrtInput(
     RouteRequest request,
+    AccessEgressPreferences configuredAccessEgress,
     GraphQLTypes.GraphQLDrtInput drtInput,
     @Nullable String requestId,
     @Nullable String areaTimezone
@@ -272,6 +277,7 @@ public class RouteRequestMapper {
     if (accessEgress != null) {
       DrtAccessEgressMapper.map(
         request,
+        configuredAccessEgress,
         accessEgress.getGraphQLMaxWalkDuration(),
         accessEgress.getGraphQLMaxDrtDuration(),
         accessEgress.getGraphQLMaxDrtStopCount()
