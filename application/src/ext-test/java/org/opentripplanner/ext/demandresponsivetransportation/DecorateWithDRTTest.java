@@ -331,4 +331,62 @@ class DecorateWithDRTTest {
 
     assertTrue(result.get(0).isFlaggedForDeletion());
   }
+
+  /** Bus to stop B at 18:40, then walk, car and walk to the destination F. */
+  static Itinerary carEgress(int busDeparture, int busArrival) {
+    return newItinerary(A, busDeparture)
+      .bus(1, busDeparture, busArrival, B)
+      .walk(60, C)
+      .drive(busArrival + 60, busArrival + 600, D)
+      .walk(60, F)
+      .build();
+  }
+
+  /**
+   * Arrive by 19:00: the real egress drops off at 18:58 and the walk takes 4 minutes, so the
+   * itinerary ends at 19:02 and no longer answers the request (F3). Dropping off at 18:50 it ends
+   * at 18:54 and stays.
+   */
+  @Test
+  void anArriveByItineraryThatEndsAfterTheRequestedTimeIsRemoved() {
+    var request = request(time("19:00"), true, 0);
+    var late = new FakeService(item -> estimate(epoch(time("18:45")), epoch(time("18:58")), 60, 240)
+    );
+    var onTime = new FakeService(item ->
+      estimate(epoch(time("18:42")), epoch(time("18:50")), 60, 240)
+    );
+
+    var lateResult = new DecorateWithDRT(List.of(late), request).filter(
+      List.of(carEgress(time("18:20"), time("18:40")))
+    );
+    var onTimeResult = new DecorateWithDRT(List.of(onTime), request).filter(
+      List.of(carEgress(time("18:20"), time("18:40")))
+    );
+
+    var removed = lateResult.get(0);
+    assertTrue(removed.isFlaggedForDeletion());
+    assertEquals(newTime(time("19:02")), removed.endTime());
+    assertEquals(
+      List.of(DecorateWithDRT.DRT_ARRIVES_LATE),
+      removed.getSystemNotices().stream().map(n -> n.tag()).toList()
+    );
+    var kept = onTimeResult.get(0);
+    assertFalse(kept.isFlaggedForDeletion());
+    assertEquals(newTime(time("18:54")), kept.endTime());
+  }
+
+  /** In leave-at the requested time is a departure: arriving after it is the normal case. */
+  @Test
+  void aLeaveAtItineraryIsNeverRemovedForEndingAfterTheRequestedTime() {
+    var request = request(time("18:20"), false, 0);
+    var service = new FakeService(item ->
+      estimate(epoch(time("18:45")), epoch(time("18:58")), 60, 240)
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(carEgress(time("18:20"), time("18:40")))
+    );
+
+    assertFalse(result.get(0).isFlaggedForDeletion());
+  }
 }

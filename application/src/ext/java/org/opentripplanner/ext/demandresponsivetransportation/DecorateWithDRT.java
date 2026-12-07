@@ -46,6 +46,11 @@ public class DecorateWithDRT implements ItineraryListFilter {
   private static final Logger LOG = LoggerFactory.getLogger(DecorateWithDRT.class);
 
   public static final String NO_DRT_AVAILABLE = "no-drt-available";
+  /**
+   * An arrive-by itinerary that, with the real DRT times, ends after the requested time: it no
+   * longer answers the request, so it is removed before ranking and cropping.
+   */
+  public static final String DRT_ARRIVES_LATE = "drt-arrives-late";
   private final List<DemandResponsiveTransportationService> drtServices;
   private final RouteRequest request;
 
@@ -229,8 +234,26 @@ public class DecorateWithDRT implements ItineraryListFilter {
       flagForDeletion(i);
     } else {
       i.setLegs(finals.get());
+      if (arrivesAfterTheRequestedTime(i)) {
+        LOG.info(
+          "[DRT] itinerary removed: arrive-by asked for {} and the real DRT times end at {}",
+          request.dateTime(),
+          i.endTime()
+        );
+        i.flagForDeletion(
+          new SystemNotice(
+            DRT_ARRIVES_LATE,
+            "This itinerary is marked as deleted by the " + DRT_ARRIVES_LATE + " filter."
+          )
+        );
+      }
     }
     return i;
+  }
+
+  /** In arrive-by, an itinerary must end by the requested time (spec intermodal-fixes F3). */
+  private boolean arrivesAfterTheRequestedTime(Itinerary i) {
+    return request.arriveBy() && i.endTime().toInstant().isAfter(request.dateTime());
   }
 
   private Leg decorateLegFromEstimates(
