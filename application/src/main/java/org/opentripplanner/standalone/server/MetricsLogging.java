@@ -24,12 +24,16 @@ import org.opentripplanner.graph_builder.issue.api.DataImportIssueSummary;
 import org.opentripplanner.raptor.configure.RaptorConfig;
 import org.opentripplanner.routing.algorithm.raptoradapter.transit.TripSchedule;
 import org.opentripplanner.transit.service.TimetableRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * This class is responsible for wiring up various metrics to micrometer, which we use for
  * performance logging, through the Actuator API.
  */
 public class MetricsLogging {
+
+  private static final Logger LOG = LoggerFactory.getLogger(MetricsLogging.class);
 
   @Inject
   public MetricsLogging(
@@ -91,6 +95,18 @@ public class MetricsLogging {
         "raptorHeuristics",
         List.of(Tag.of("pool", "raptorHeuristics"))
       ).bindTo(Metrics.globalRegistry);
+    }
+
+    if (timetableRepository.hasTransit()) {
+      var feedServiceEnd = new FeedServiceEndMetrics(
+        timetableRepository.getCalendarService(),
+        timetableRepository.getTimeZone()
+      );
+      feedServiceEnd.bindTo(Metrics.globalRegistry);
+      LOG.info(
+        "Feed service ends (last service date by feed): {}",
+        feedServiceEnd.lastServiceDateByFeed()
+      );
     }
 
     final Map<String, Long> issueCount = issueSummary.asMap();
