@@ -48,31 +48,4 @@ public class Passengers implements Serializable {
   public String toString() {
     return "Passengers{" + "regular=" + regular + ", wheelchair=" + wheelchair + '}';
   }
-
-  /**
-   * Builder for creating Passengers instances
-   */
-  public static class Builder {
-
-    private int regular = 1; // default to 1 regular passenger
-    private int wheelchair = 0; // default to 0 wheelchair passengers
-
-    public Builder regular(int regular) {
-      this.regular = regular;
-      return this;
-    }
-
-    public Builder wheelchair(int wheelchair) {
-      this.wheelchair = wheelchair;
-      return this;
-    }
-
-    public Passengers build() {
-      return new Passengers(regular, wheelchair);
-    }
-  }
-
-  public static Builder builder() {
-    return new Builder();
-  }
 }

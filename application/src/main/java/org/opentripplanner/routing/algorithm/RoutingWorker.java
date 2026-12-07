@@ -20,7 +20,6 @@ import org.opentripplanner.ext.demandresponsivetransportation.DrtIoExecutor;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtLogContext;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtRequestContext;
 import org.opentripplanner.ext.demandresponsivetransportation.model.DRTLeg;
-import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.framework.application.OTPFeature;
 import org.opentripplanner.framework.application.OTPRequestTimeoutException;
 import org.opentripplanner.model.plan.Itinerary;
@@ -350,12 +349,14 @@ public class RoutingWorker {
    * Shift a single direct DRT itinerary by calling the DRT API for each car leg,
    * replacing it with a {@link DRTLeg} that has real times and correct generalized cost.
    * <p>
-   * Leave-at asks the ride by pickup at the requested time. Arrive-by asks it by its latest
-   * dropoff: the requested arrival minus the walk from the dropoff to the destination, the street
-   * walk after the car leg (no estimate exists before this ask). The passenger then leaves in
-   * time for the pickup (no wait), and the legs before the ride move with it. Whether the answer
-   * still arrives by the requested time is the decoration's real-answer check (spec
-   * intermodal-fixes F3): an itinerary that ends late is removed there.
+   * Leave-at asks the ride of the car leg by pickup at the requested time. Arrive-by asks it as
+   * the access re-timing does (spec intermodal-fixes F2): from the itinerary's origin to its
+   * destination, so the provider's walks are the whole walks the final legs show, by its latest
+   * dropoff, the requested arrival minus the walk from the dropoff to the destination. That walk
+   * is OTP's street walk after the car leg (no estimate exists before this ask). The passenger
+   * then leaves in time for the pickup (no wait), and the legs before the ride move with it.
+   * Whether the answer still arrives by the requested time is the decoration's real-answer check
+   * (F3): an itinerary that ends late is removed there.
    *
    * @return the updated itinerary, or {@code null} if DRT is not available for this trip.
    */
@@ -384,8 +385,8 @@ public class RoutingWorker {
             extData.areaId(),
             extData.userId(),
             extData.rideType(),
-            leg.getFrom().coordinate,
-            leg.getTo().coordinate,
+            allLegs.get(0).getFrom().coordinate,
+            allLegs.get(allLegs.size() - 1).getTo().coordinate,
             extData.passengers().regular(),
             extData.passengers().wheelchair(),
             latestDropoff,
@@ -431,12 +432,10 @@ public class RoutingWorker {
 
         // Leave-at: the user departs at request.dateTime(), and waits at the pickup point until
         // the vehicle comes. Arrive-by: the user leaves in time for the pickup, without a wait.
-        var legStartTime = latestDropoff != null
-          ? Instant.ofEpochSecond(
-            drtResponse.user_expected_pickup_time() - pickupWalkingSeconds(drtResponse)
-          ).atZone(sl.getStartTime().getZone())
-          : request.dateTime().atZone(sl.getStartTime().getZone());
-        long waitingSeconds = DRTLeg.computeWaitingSeconds(drtResponse, legStartTime);
+        var legStartTime = request.dateTime().atZone(sl.getStartTime().getZone());
+        long waitingSeconds = latestDropoff != null
+          ? 0
+          : DRTLeg.computeWaitingSeconds(drtResponse, legStartTime);
         int legCost = DRTLeg.computeGeneralizedCost(
           drtResponse,
           walkReluctance,
@@ -445,7 +444,11 @@ public class RoutingWorker {
           1.0 // waitReluctance, same as transit wait
         );
         costDelta += legCost - sl.getGeneralizedCost();
-        updatedLegs.add(new DRTLeg(sl, drtResponse, legCost, legStartTime));
+        updatedLegs.add(
+          latestDropoff != null
+            ? new DRTLeg(sl, drtResponse, legCost)
+            : new DRTLeg(sl, drtResponse, legCost, legStartTime)
+        );
 
         LOG.info(
           "[DRT] direct decoration | from=({},{}) → ({},{}) | {}={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s | waitingSeconds={}s | cost={}",
@@ -457,7 +460,7 @@ public class RoutingWorker {
           latestDropoff != null ? latestDropoff : request.dateTime(),
           drtResponse.user_expected_pickup_time(),
           drtResponse.user_expected_dropoff_time(),
-          pickupWalkingSeconds(drtResponse),
+          drtResponse.pickup_walking_seconds() != null ? drtResponse.pickup_walking_seconds() : 0L,
           drtResponse.dropoff_walking_seconds() != null
             ? drtResponse.dropoff_walking_seconds()
             : 0L,
@@ -496,12 +499,6 @@ public class RoutingWorker {
       walk += Math.max(0, legs.get(j).getDuration().toSeconds());
     }
     return walk;
-  }
-
-  private static long pickupWalkingSeconds(ShotlArrivalEstimateResponse estimate) {
-    return estimate.pickup_walking_seconds() != null
-      ? Math.max(0, estimate.pickup_walking_seconds())
-      : 0L;
   }
 
   /** Each leg before the first DRT leg is moved to end where the next one starts. */

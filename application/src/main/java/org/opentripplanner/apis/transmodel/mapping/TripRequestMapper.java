@@ -143,11 +143,10 @@ public class TripRequestMapper {
     Passengers passengers = null;
     Map<String, Object> passengersMap = (Map<String, Object>) drtInput.get("passengers");
     if (passengersMap != null) {
-      Integer regular = (Integer) passengersMap.get("regular");
-      Integer wheelchair = (Integer) passengersMap.get("wheelchair");
+      // Both counts are non-null in the schema: a request without them fails validation.
       passengers = new Passengers(
-        regular != null ? regular : 1,
-        wheelchair != null ? wheelchair : 0
+        (Integer) passengersMap.get("regular"),
+        (Integer) passengersMap.get("wheelchair")
       );
     }
 

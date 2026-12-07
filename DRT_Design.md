@@ -543,12 +543,12 @@ When the direct mode is DRT (`modes.direct: [DRT]`), the router also produces do
 2. **Before the filter chain**, `shiftDirectDrtItineraries()` processes each direct itinerary:
    - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`:
      - **leave-at**: by pickup at the requested time (the passenger waits at the pickup point until the vehicle comes);
-     - **arrive-by**: by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing (§6): the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
+     - **arrive-by**: as the access re-timing asks (§6, F2), from the itinerary's origin to its destination, so the provider's walks are the whole walks the final legs show. It asks by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing: the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
    - Creates a DRTLeg with real times and computed generalized cost
    - Calculates cost delta (new DRT cost - old A* cost) and updates itinerary cost
    - Fixes temporal overlaps in the timeline
 3. **Walk search** also runs to provide a walk-only baseline
-4. **The real-answer check (F3)** in `DecorateWithDRT` keeps or drops the arrive-by direct trip. The final legs (§6) take the walk from the provider, so the trip ends at drop-off + `dropoff_walking_seconds`. If that is after the requested time (the provider's own walk is longer than OTP's street walk), the trip is removed with `drt-arrives-late`. Arrive-by gets a working direct trip, and the trip never ends late: the provider is asked to drop off in time, and the check removes any trip that still ends late.
+4. **The real-answer check (F3)** in `DecorateWithDRT` keeps or drops the arrive-by direct trip. The final legs (§6) take the walk from the provider, so the trip ends at drop-off + `dropoff_walking_seconds`. If that is after the requested time, the trip is removed with `drt-arrives-late`. This happens when the drop-off is later than asked, or when the provider's own walk is longer than OTP's street walk was. A trip that is offered arrives by the requested time.
 
 ```
 Example (arrive-by 19:00, OTP: walk 1 min, car 18:40-18:58, walk 2 min):

@@ -3,9 +3,11 @@ package org.opentripplanner.apis.gtfs;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import graphql.ErrorType;
+import graphql.ExecutionInput;
 import graphql.ExecutionResult;
 import graphql.GraphQL;
-import graphql.validation.ValidationError;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.opentripplanner._support.time.ZoneIds;
 import org.opentripplanner.apis.support.graphql.injectdoc.ApiDocumentationProfile;
@@ -56,10 +58,29 @@ class DrtPassengersValidationTest {
     return GraphQL.newGraphQL(schema).build().execute(TRANSMODEL_QUERY.formatted(passengers));
   }
 
+  /** As rides sends it: the drt input as a variable. */
+  private static ExecutionResult gtfsWithVariable(Map<String, Object> drt) {
+    var schema = SchemaFactory.createSchemaWithDefaultInjection(new RouteRequest());
+    var query =
+      """
+      query ($drt: DRTInput) {
+        planConnection(
+          origin: { location: { coordinate: { latitude: 41.38, longitude: 2.17 } } }
+          destination: { location: { coordinate: { latitude: 41.40, longitude: 2.18 } } }
+          drt: $drt
+        ) { edges { node { start } } }
+      }
+      """;
+    return GraphQL.newGraphQL(schema)
+      .build()
+      .execute(ExecutionInput.newExecutionInput(query).variables(Map.of("drt", drt)).build());
+  }
+
+  /** Refused before execution: every error is classified as a validation error. */
   private static boolean isValidationError(ExecutionResult result) {
     return (
       !result.getErrors().isEmpty() &&
-      result.getErrors().stream().allMatch(e -> e instanceof ValidationError)
+      result.getErrors().stream().allMatch(e -> e.getErrorType() == ErrorType.ValidationError)
     );
   }
 
@@ -74,6 +95,24 @@ class DrtPassengersValidationTest {
     assertTrue(isValidationError(gtfs(", passengers: { regular: 1 }")));
     assertTrue(isValidationError(gtfs(", passengers: { wheelchair: 0 }")));
     assertTrue(isValidationError(transmodel(", passengers: { regular: 1 }")));
+    assertTrue(isValidationError(transmodel(", passengers: { wheelchair: 0 }")));
+  }
+
+  @Test
+  void aDrtVariableWithoutPassengersIsAValidationError() {
+    assertTrue(isValidationError(gtfsWithVariable(Map.of("areaId", "area-1"))));
+    assertTrue(
+      isValidationError(
+        gtfsWithVariable(Map.of("areaId", "area-1", "passengers", Map.of("regular", 1)))
+      )
+    );
+    assertFalse(
+      isValidationError(
+        gtfsWithVariable(
+          Map.of("areaId", "area-1", "passengers", Map.of("regular", 1, "wheelchair", 0))
+        )
+      )
+    );
   }
 
   @Test
