@@ -167,6 +167,18 @@ public final class DrtFinalLegs {
     return cost;
   }
 
+  /**
+   * When the passenger sets off towards the car or DRT leg at {@code index}: the start of the
+   * street walk right before it, which the final legs replace by the provider's walk, else the
+   * leg's own start.
+   */
+  public static ZonedDateTime setOffTime(List<Leg> legs, int index) {
+    if (index > 0 && isStreetWalk(legs.get(index - 1))) {
+      return legs.get(index - 1).getStartTime();
+    }
+    return legs.get(index).getStartTime();
+  }
+
   private static boolean isStreetWalk(Leg leg) {
     return (
       leg instanceof StreetLeg sl && !(leg instanceof DRTLeg) && sl.getMode() == TraverseMode.WALK

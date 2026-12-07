@@ -726,7 +726,7 @@ cost = (walkToPickup + walkFromDropoff) * walkReluctance
 Where:
 - `walkToPickup` = `pickup_walking_seconds` from Shotl (walk from origin to vehicle pickup)
 - `walkFromDropoff` = `dropoff_walking_seconds` from Shotl (walk from vehicle dropoff to destination/stop)
-- `waitingSeconds` = `max(0, user_expected_pickup_time - (legStartTime + pickup_walking_seconds))` — time the user waits at the pickup point for the vehicle
+- `waitingSeconds` = `max(0, user_expected_pickup_time - (setOff + pickup_walking_seconds))` — time the user waits at the pickup point for the vehicle. Only egress legs have one: `setOff` is when the passenger leaves the transit stop (the start of the street walk the final legs replace by the provider's walk). Access and direct legs have none
 - `drtDuration` = `user_expected_dropoff_time - user_expected_pickup_time` (actual ride time)
 - `walkReluctance` = **2.0** (default)
 - `waitReluctance` = **1.0** (same as transit wait)
@@ -1576,10 +1576,12 @@ Waiting at the pickup point is part of a DRT leg's duration and cost (§9):
 `DRTLeg.waitingSeconds = max(0, vehiclePickup - (legStart + walkToPickup))`, exposed as
 `DRTEstimate.waitingSeconds` in both GraphQL APIs. Tests: `model/DRTLegWaitingTimeTest.java`.
 
-- **Egress and direct legs** are built with an explicit `legStartTime` (the 4-arg `DRTLeg`
-  constructor), so the wait is inside the leg.
-- **Access legs** use the 3-arg constructor, which back-computes the start time with zero
-  waiting. Gaps before an access `DRTLeg` can therefore still exist, which is why
+- **Egress legs** are built with an explicit `legStartTime` (the 4-arg `DRTLeg`
+  constructor), so the wait is inside the leg. The cost counts it from when the passenger sets
+  off from the transit stop (the start of the street walk the final legs replace by the
+  provider's walk), so every second after the arrival is charged once.
+- **Access and direct legs** use the 3-arg constructor, which back-computes the start time with
+  zero waiting (direct: the passenger leaves in time for the pickup, no wait is charged, §7). Gaps before an access `DRTLeg` can therefore still exist, which is why
   `fixTemporalOverlaps` (§11) keeps its gap-preserving logic.
 - **Before RAPTOR** the access adapter counts the wait at the pickup once, inside its duration
   (§4, F1). **After RAPTOR** an access timed to its train has no wait at the pickup: the passenger

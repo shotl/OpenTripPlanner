@@ -344,6 +344,36 @@ class DecorateWithDRTTest {
   }
 
   /**
+   * An access without an estimate before RAPTOR (arrive-by) carried the car leg's street cost and
+   * the street walks next to it: the DRT leg's cost replaces all three, so each walk is counted
+   * once. Timed to its train, it has no wait.
+   */
+  @Test
+  void anArriveByAccessCountsEachWalkOnce() {
+    var request = request(time("09:00"), true, 60);
+    var service = new FakeService(item ->
+      estimate(epoch(time("08:15")), epoch(time("08:37")), 60, 120)
+    );
+    var itinerary = carAccessAt(time("08:00"), time("08:41"), time("08:58"));
+    var legs = itinerary.getLegs();
+    int walksAndCar =
+      legs.get(0).getGeneralizedCost() +
+      legs.get(1).getGeneralizedCost() +
+      legs.get(2).getGeneralizedCost();
+    int before = itinerary.getGeneralizedCost();
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(List.of(itinerary));
+
+    var decorated = result.get(0);
+    assertFalse(decorated.isFlaggedForDeletion());
+    // walks 60 + 120 s, ride 22 min, no wait
+    double walkReluctance = request.preferences().walk().reluctance();
+    double carReluctance = request.preferences().car().reluctance();
+    int drtCost = (int) Math.round(180 * walkReluctance + 1320 * carReluctance);
+    assertEquals(before - walksAndCar + drtCost, decorated.getGeneralizedCost());
+  }
+
+  /**
    * The DRT egress cost replaces the car leg and the street walks next to it: the final legs show
    * the provider's walks, which the DRT leg's cost counts, so each walk is counted once.
    */
@@ -365,11 +395,12 @@ class DecorateWithDRTTest {
 
     var decorated = result.get(0);
     assertFalse(decorated.isFlaggedForDeletion());
-    // The car leg starts at 18:41: at the pickup 18:42:30 after the 90 s walk, the vehicle comes
-    // at 18:45 (150 s wait); walks 90 + 240 s, ride 13 min.
+    // The passenger sets off from the stop at the bus arrival, 18:40: at the pickup 18:41:30
+    // after the provider's 90 s walk, the vehicle comes at 18:45 (210 s wait, every second from
+    // the arrival charged once); walks 90 + 240 s, ride 13 min.
     double walkReluctance = request.preferences().walk().reluctance();
     double carReluctance = request.preferences().car().reluctance();
-    int drtCost = (int) Math.round(330 * walkReluctance + 150 + 780 * carReluctance);
+    int drtCost = (int) Math.round(330 * walkReluctance + 210 + 780 * carReluctance);
     assertEquals(before - carAndWalks + drtCost, decorated.getGeneralizedCost());
   }
 

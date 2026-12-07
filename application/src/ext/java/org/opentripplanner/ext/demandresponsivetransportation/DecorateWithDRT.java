@@ -304,7 +304,13 @@ public class DecorateWithDRT implements ItineraryListFilter {
     DRTLeg drtLeg;
     if (isEgress) {
       var legStartTime = leg.getStartTime();
-      waitingSeconds = DRTLeg.computeWaitingSeconds(drtEstimationResponse, legStartTime);
+      // The wait is counted from when the passenger sets off from the transit stop (the start of
+      // the street walk the final legs replace by the provider's walk), so no second goes
+      // uncharged now that the cost takes that walk off.
+      waitingSeconds = DRTLeg.computeWaitingSeconds(
+        drtEstimationResponse,
+        DrtFinalLegs.setOffTime(allLegs, allLegs.indexOf(leg))
+      );
       legCost = DRTLeg.computeGeneralizedCost(
         drtEstimationResponse,
         request.preferences().walk().reluctance(),
