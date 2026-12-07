@@ -7,31 +7,41 @@ import org.opentripplanner.framework.model.TimeAndCost;
 import org.opentripplanner.raptor.api.model.RaptorCostConverter;
 import org.opentripplanner.routing.algorithm.raptoradapter.transit.DefaultAccessEgress;
 import org.opentripplanner.routing.algorithm.raptoradapter.transit.RoutingAccessEgress;
+import org.opentripplanner.street.search.state.State;
 
 /**
- * This class is used to adapt the DRT accesses (not egresses) into a time-dependent
- * multi-leg {@link DefaultAccessEgress}.
+ * Adapts a DRT access (not an egress) to the estimate of the DRT provider (Shotl), so Raptor
+ * sees the real door-to-platform time and cost instead of the car time of the street search.
  * <p>
- * It shifts the departure time by the pickup delay and overrides the access duration
- * with the actual DRT travel duration (from the Shotl API), replacing the car-based
- * duration from street routing.
+ * The duration runs from the passenger's door to the platform, counted once: the walk to the
+ * pickup, the wait for the vehicle, the ride, the walk from the drop-off to the platform and the
+ * request's Shotl → transit margin ({@code accessBufferSeconds}). There is no departure shift:
+ * the access leaves at the requested time like any other access, and Raptor is free to move it
+ * later to meet a later departure.
  * <p>
- * The generalized cost is recomputed using the real DRT travel duration and the walking
- * durations reported by the DRT API, each multiplied by the appropriate reluctance:
+ * The access counts as one ride ({@link #numberOfRides()}), as upstream flex does, so Raptor adds
+ * the request's transfer slack before the first boarding. That slack is not a rule of the DRT
+ * connection: the duration given to Raptor is the door-to-platform duration minus the transfer
+ * slack (never below zero), so that Raptor's slack adds back exactly what was taken and a
+ * connection holds when {@code drop-off + walk to the platform + margin <= departure}.
+ * <p>
+ * The generalized cost is computed from the real parts, each with its reluctance:
  * <pre>
- *   cost = (walkToPickup + walkFromDropoff) × walkReluctance + drtDuration × carReluctance
+ *   cost = (walkToPickup + walkFromDropoff) × walkReluctance
+ *        + (waiting + accessBuffer) × 1.0
+ *        + drtDuration × carReluctance
  * </pre>
- * This replaces the stale cost from the A* street routing, which was based on OSM car speeds
- * rather than the actual DRT travel time.
  */
 public final class DemandResponsiveTransportationAccessAdapter extends DefaultAccessEgress {
 
-  private final Duration arrival;
+  /** The provider's pickup delay at the requested time; kept for logging. */
+  private final Duration pickupDelay;
   private final int drtDurationSeconds;
   private final int walkToPickupSeconds;
   private final int walkFromDropoffSeconds;
   private final int waitingSeconds;
   private final int accessBufferSeconds;
+  private final int transferSlackSeconds;
   private final double walkReluctance;
   private final double carReluctance;
 
@@ -40,44 +50,31 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
 
   public DemandResponsiveTransportationAccessAdapter(
     RoutingAccessEgress access,
-    Duration arrival,
+    Duration pickupDelay,
     Duration drtDuration,
     long walkToPickupSeconds,
     long walkFromDropoffSeconds,
     long waitingSeconds,
     int accessBufferSeconds,
+    int transferSlackSeconds,
     double walkReluctance,
     double carReluctance,
     @Nullable ShotlArrivalEstimateResponse shotlResponse
   ) {
-    super(
+    this(
       access.stop(),
-      (int) (walkToPickupSeconds +
-        waitingSeconds +
-        drtDuration.toSeconds() +
-        walkFromDropoffSeconds +
-        accessBufferSeconds),
-      computeGeneralizedCost(
-        (int) walkToPickupSeconds,
-        (int) drtDuration.toSeconds(),
-        (int) walkFromDropoffSeconds,
-        (int) waitingSeconds,
-        accessBufferSeconds,
-        walkReluctance,
-        carReluctance
-      ),
-      TimeAndCost.ZERO,
-      access.getLastState()
+      pickupDelay,
+      (int) drtDuration.toSeconds(),
+      (int) walkToPickupSeconds,
+      (int) walkFromDropoffSeconds,
+      (int) waitingSeconds,
+      accessBufferSeconds,
+      transferSlackSeconds,
+      walkReluctance,
+      carReluctance,
+      access.getLastState(),
+      shotlResponse
     );
-    this.arrival = arrival;
-    this.drtDurationSeconds = (int) drtDuration.toSeconds();
-    this.walkToPickupSeconds = (int) walkToPickupSeconds;
-    this.walkFromDropoffSeconds = (int) walkFromDropoffSeconds;
-    this.waitingSeconds = (int) waitingSeconds;
-    this.accessBufferSeconds = accessBufferSeconds;
-    this.walkReluctance = walkReluctance;
-    this.carReluctance = carReluctance;
-    this.shotlResponse = shotlResponse;
   }
 
   public DemandResponsiveTransportationAccessAdapter(
@@ -85,65 +82,42 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
     TimeAndCost penalty
   ) {
     super(other, penalty);
-    this.arrival = other.arrival;
+    this.pickupDelay = other.pickupDelay;
     this.drtDurationSeconds = other.drtDurationSeconds;
     this.walkToPickupSeconds = other.walkToPickupSeconds;
     this.walkFromDropoffSeconds = other.walkFromDropoffSeconds;
     this.waitingSeconds = other.waitingSeconds;
     this.accessBufferSeconds = other.accessBufferSeconds;
+    this.transferSlackSeconds = other.transferSlackSeconds;
     this.walkReluctance = other.walkReluctance;
     this.carReluctance = other.carReluctance;
     this.shotlResponse = other.shotlResponse;
   }
 
-  /**
-   * Creates a copy of this adapter for a sibling stop that shares the same parent station
-   * as the original DRT stop. The DRT leg is identical (same pickup delay, same route to
-   * the DRT stop), but additional walk time is added for the transfer from the DRT stop
-   * to the sibling stop.
-   * <p>
-   * This avoids extra DRT API calls: the DRT estimate is computed once for the car-accessible
-   * stop, then reused for all sibling stops with only the walk time difference.
-   */
-  public DemandResponsiveTransportationAccessAdapter forSiblingStop(
-    int siblingStopIndex,
-    int additionalWalkSeconds
-  ) {
-    return new DemandResponsiveTransportationAccessAdapter(
-      siblingStopIndex,
-      this.arrival,
-      this.drtDurationSeconds,
-      this.walkToPickupSeconds,
-      this.walkFromDropoffSeconds + additionalWalkSeconds,
-      this.waitingSeconds,
-      this.accessBufferSeconds,
-      this.walkReluctance,
-      this.carReluctance,
-      this.getLastState(),
-      this.shotlResponse
-    );
-  }
-
   private DemandResponsiveTransportationAccessAdapter(
     int stopIndex,
-    Duration arrival,
+    Duration pickupDelay,
     int drtDurationSeconds,
     int walkToPickupSeconds,
     int walkFromDropoffSeconds,
     int waitingSeconds,
     int accessBufferSeconds,
+    int transferSlackSeconds,
     double walkReluctance,
     double carReluctance,
-    org.opentripplanner.street.search.state.State lastState,
+    State lastState,
     @Nullable ShotlArrivalEstimateResponse shotlResponse
   ) {
     super(
       stopIndex,
-      walkToPickupSeconds +
-      waitingSeconds +
-      drtDurationSeconds +
-      walkFromDropoffSeconds +
-      accessBufferSeconds,
+      raptorDurationSeconds(
+        walkToPickupSeconds +
+        waitingSeconds +
+        drtDurationSeconds +
+        walkFromDropoffSeconds +
+        accessBufferSeconds,
+        transferSlackSeconds
+      ),
       computeGeneralizedCost(
         walkToPickupSeconds,
         drtDurationSeconds,
@@ -156,41 +130,59 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
       TimeAndCost.ZERO,
       lastState
     );
-    this.arrival = arrival;
+    this.pickupDelay = pickupDelay;
     this.drtDurationSeconds = drtDurationSeconds;
     this.walkToPickupSeconds = walkToPickupSeconds;
     this.walkFromDropoffSeconds = walkFromDropoffSeconds;
     this.waitingSeconds = waitingSeconds;
     this.accessBufferSeconds = accessBufferSeconds;
+    this.transferSlackSeconds = transferSlackSeconds;
     this.walkReluctance = walkReluctance;
     this.carReluctance = carReluctance;
     this.shotlResponse = shotlResponse;
   }
 
-  @Override
-  public int earliestDepartureTime(int requestedDepartureTime) {
-    return super.earliestDepartureTime(requestedDepartureTime) + (int) arrival.toSeconds();
+  /**
+   * Creates a copy of this adapter for a sibling stop that shares the same parent station
+   * as the original DRT stop. The DRT leg is identical (same estimate, same route to the DRT
+   * stop), but additional walk time is added for the transfer from the DRT stop to the sibling
+   * stop.
+   * <p>
+   * This avoids extra DRT API calls: the DRT estimate is computed once for the car-accessible
+   * stop, then reused for all sibling stops with only the walk time difference.
+   */
+  public DemandResponsiveTransportationAccessAdapter forSiblingStop(
+    int siblingStopIndex,
+    int additionalWalkSeconds
+  ) {
+    return new DemandResponsiveTransportationAccessAdapter(
+      siblingStopIndex,
+      this.pickupDelay,
+      this.drtDurationSeconds,
+      this.walkToPickupSeconds,
+      this.walkFromDropoffSeconds + additionalWalkSeconds,
+      this.waitingSeconds,
+      this.accessBufferSeconds,
+      this.transferSlackSeconds,
+      this.walkReluctance,
+      this.carReluctance,
+      this.getLastState(),
+      this.shotlResponse
+    );
   }
 
-  @Override
-  public int latestArrivalTime(int requestedArrivalTime) {
-    return super.latestArrivalTime(requestedArrivalTime) + (int) arrival.toSeconds();
+  /**
+   * The duration Raptor gets: the door-to-platform duration minus the transfer slack Raptor adds
+   * after an access with a ride, never below zero.
+   */
+  static int raptorDurationSeconds(int doorToPlatformSeconds, int transferSlackSeconds) {
+    return Math.max(0, doorToPlatformSeconds - Math.max(0, transferSlackSeconds));
   }
 
   @Override
   public int numberOfRides() {
     // We only support one leg at the moment
     return 1;
-  }
-
-  @Override
-  public boolean hasOpeningHours() {
-    return true;
-  }
-
-  @Override
-  public String openingHoursToString() {
-    return "Arrival in " + arrival.toString();
   }
 
   @Override
@@ -205,6 +197,22 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
   @Nullable
   public ShotlArrivalEstimateResponse getShotlResponse() {
     return shotlResponse;
+  }
+
+  /** The provider's pickup delay at the requested time (logging only; no departure shift). */
+  public Duration pickupDelay() {
+    return pickupDelay;
+  }
+
+  /** Walk to the pickup + wait + ride + walk to the platform + margin, counted once. */
+  public int doorToPlatformSeconds() {
+    return (
+      walkToPickupSeconds +
+      waitingSeconds +
+      drtDurationSeconds +
+      walkFromDropoffSeconds +
+      accessBufferSeconds
+    );
   }
 
   public double getWalkReluctance() {

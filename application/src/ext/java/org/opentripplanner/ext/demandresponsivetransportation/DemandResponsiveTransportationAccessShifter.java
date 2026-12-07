@@ -17,8 +17,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Utility method to shift the start of the journey and adjust access/egress duration based on
- * actual DRT travel times from the service API.
+ * Replaces the car duration and cost of each DRT access with the provider's estimate at the
+ * requested time, before Raptor. The access keeps no departure shift: its duration already runs
+ * from the door (walk, wait, ride, walk, margin; see
+ * {@link DemandResponsiveTransportationAccessAdapter}).
  */
 public class DemandResponsiveTransportationAccessShifter {
 
@@ -136,6 +138,9 @@ public class DemandResponsiveTransportationAccessShifter {
     int accessBufferSeconds = request.demandResponsiveExtData() != null
       ? request.demandResponsiveExtData().accessBufferSeconds()
       : 0;
+    // Raptor adds the transfer slack after an access with a ride; the adapter takes it off its
+    // duration so the connection needs only the drop-off, the walk and the margin (F18).
+    int transferSlackSeconds = (int) preferences.transfer().slack().toSeconds();
     for (var access : carAccesses) {
       var result = shiftResults.get(access.key());
       if (result != null && result.isSuccess()) {
@@ -149,6 +154,7 @@ public class DemandResponsiveTransportationAccessShifter {
             shift.walkFromDropoffSeconds(),
             shift.waitingSeconds(),
             accessBufferSeconds,
+            transferSlackSeconds,
             preferences.walk().reluctance(),
             preferences.car().reluctance(),
             shift.shotlResponse()

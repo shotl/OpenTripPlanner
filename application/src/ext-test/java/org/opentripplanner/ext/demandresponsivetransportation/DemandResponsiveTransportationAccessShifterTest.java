@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.stream.Stream;
@@ -107,26 +106,23 @@ class DemandResponsiveTransportationAccessShifterTest {
       "Shifted access should be wrapped in DemandResponsiveTransportationAccessAdapter"
     );
 
-    // Verify the start time is shifted by the expected delay
-    var shiftedStart = shiftedAccess.earliestDepartureTime(
-      NOW.atZone(ZoneIds.BERLIN).toLocalTime().toSecondOfDay()
-    );
-    var expectedStart = NOW.plus(TestDemandResponsiveTransportationService.DEFAULT_ARRIVAL_DELAY)
-      .atZone(ZoneIds.BERLIN)
-      .toLocalTime();
-
+    // No departure shift: the pickup delay is inside the duration, counted once (F1)
+    int requested = NOW.atZone(ZoneIds.BERLIN).toLocalTime().toSecondOfDay();
     assertEquals(
-      expectedStart,
-      LocalTime.ofSecondOfDay(shiftedStart),
-      "Shifted start time should include DRT pickup delay"
+      requested,
+      shiftedAccess.earliestDepartureTime(requested),
+      "The access leaves at the requested time; the pickup delay is not added again"
     );
 
-    // Verify the duration includes walk + wait + DRT + walk:
-    // 120s + 480s (10min delay - 2min walk) + 1800s + 60s = 2460s
+    // The duration from the door to the platform:
+    // 120s + 480s (10min delay - 2min walk) + 1800s + 60s = 2460s,
+    // minus the default transfer slack (120s) Raptor adds back after an access with a ride (F18)
+    var adapter = (DemandResponsiveTransportationAccessAdapter) shiftedAccess;
+    assertEquals(2460, adapter.doorToPlatformSeconds());
     assertEquals(
-      2460,
+      2460 - 120,
       shiftedAccess.durationInSeconds(),
-      "Access duration should include walk to pickup (120s) + waiting (480s) + DRT travel (1800s) + walk from dropoff (60s)"
+      "Access duration is walk (120s) + waiting (480s) + DRT (1800s) + walk (60s) - transfer slack (120s)"
     );
   }
 
