@@ -313,7 +313,7 @@ class RoutingWorkerDirectDrtTest {
   }
 
   @Test
-  void leaveAtWithAWalkBeforeTheCarCountsTheWaitFromTheOriginAndBothWalksOnce() {
+  void leaveAtWithAWalkBeforeTheCarCountsBothWalksOnceAndNoWait() {
     var service = new FakeService(pickup ->
       estimate(pickup.getEpochSecond() + 300, pickup.getEpochSecond() + 1200, 90, 60)
     );
@@ -326,10 +326,13 @@ class RoutingWorkerDirectDrtTest {
     var shifted = shift(request(time("18:00"), false), itinerary, service);
 
     assertEquals(List.of(List.of(A.coordinate, B.coordinate)), service.endpoints);
-    // The provider's 90 s walk starts at the origin: at the pickup 18:01:30, the vehicle at 18:05.
-    assertEquals(210, drtLeg(shifted).getWaitingSeconds());
-    // walks (90 + 60) s x 2.0 + wait 210 s + ride 900 s; OTP's two walks and the car leg go.
-    assertEquals(1410, shifted.getGeneralizedCost());
+    // The passenger leaves in time for the 18:05 pickup: 18:05 - 90 s, no wait.
+    var drt = drtLeg(shifted);
+    assertEquals(0, drt.getWaitingSeconds());
+    assertEquals(newTime(time("18:03:30")), drt.getStartTime());
+    assertEquals(drt.getStartTime(), shifted.getLegs().get(0).getEndTime());
+    // walks (90 + 60) s x 2.0 + ride 900 s; OTP's two walks and the car leg go.
+    assertEquals(1200, shifted.getGeneralizedCost());
   }
 
   /** The direct street search's answer for a leave-at at 18:00: drive, walk 120 s to B. */
@@ -351,13 +354,14 @@ class RoutingWorkerDirectDrtTest {
     // From the itinerary's origin to its destination, as in arrive-by.
     assertEquals(List.of(List.of(A.coordinate, B.coordinate)), service.endpoints);
     var drt = drtLeg(shifted);
-    assertEquals(newTime(time("18:00")), drt.getStartTime());
-    // 18:05 pickup, reached at 18:01 after the 60 s walk: 240 s wait.
-    assertEquals(240, drt.getWaitingSeconds());
+    // The 18:05 pickup minus the 60 s walk: no wait is charged before the ride (as OTP charges
+    // none before a transit itinerary's first departure).
+    assertEquals(newTime(time("18:04")), drt.getStartTime());
+    assertEquals(0, drt.getWaitingSeconds());
     assertEquals(newTime(time("18:21")), drt.getEndTime());
     List<Leg> legs = shifted.getLegs();
     assertEquals(drt.getEndTime(), legs.get(1).getStartTime());
-    // walks 120 s x 2.0 + wait 240 s x 1.0 + ride 900 s x 1.0, replacing the car leg and the walk
-    assertEquals(1380, shifted.getGeneralizedCost());
+    // walks 120 s x 2.0 + ride 900 s x 1.0, replacing the car leg and the walk
+    assertEquals(1140, shifted.getGeneralizedCost());
   }
 }

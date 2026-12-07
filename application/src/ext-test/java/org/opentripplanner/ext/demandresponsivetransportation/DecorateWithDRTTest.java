@@ -344,6 +344,36 @@ class DecorateWithDRTTest {
   }
 
   /**
+   * The DRT egress cost replaces the car leg and the street walks next to it: the final legs show
+   * the provider's walks, which the DRT leg's cost counts, so each walk is counted once.
+   */
+  @Test
+  void aDrtEgressCountsEachWalkOnce() {
+    var request = request(time("18:00"), false, 0);
+    var service = new FakeService(item ->
+      estimate(epoch(time("18:45")), epoch(time("18:58")), 90, 240)
+    );
+    var itinerary = carEgress(time("18:20"), time("18:40"));
+    var legs = itinerary.getLegs();
+    int carAndWalks =
+      legs.get(1).getGeneralizedCost() +
+      legs.get(2).getGeneralizedCost() +
+      legs.get(3).getGeneralizedCost();
+    int before = itinerary.getGeneralizedCost();
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(List.of(itinerary));
+
+    var decorated = result.get(0);
+    assertFalse(decorated.isFlaggedForDeletion());
+    // The car leg starts at 18:41: at the pickup 18:42:30 after the 90 s walk, the vehicle comes
+    // at 18:45 (150 s wait); walks 90 + 240 s, ride 13 min.
+    double walkReluctance = request.preferences().walk().reluctance();
+    double carReluctance = request.preferences().car().reluctance();
+    int drtCost = (int) Math.round(330 * walkReluctance + 150 + 780 * carReluctance);
+    assertEquals(before - carAndWalks + drtCost, decorated.getGeneralizedCost());
+  }
+
+  /**
    * Arrive by 19:00: the real egress drops off at 18:58 and the walk takes 4 minutes, so the
    * itinerary ends at 19:02 and no longer answers the request (F3). Dropping off at 18:50 it ends
    * at 18:54 and stays.

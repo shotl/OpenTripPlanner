@@ -477,7 +477,7 @@ Itineraries with no DRT leg and no car leg (walk, transit with walk access) are 
 3. **Apply** the estimates to each itinerary, without further I/O:
    - **Access:** the re-timed estimate serves when its drop-off is not later than asked, its own walk to the platform plus the margin still makes the train (the walk in the ask was a guess), and, in leave-at, the passenger does not leave (pickup − walk to pickup) before the requested time. Otherwise, in leave-at, the before-RAPTOR estimate (pickup at the requested time) is kept if it still connects; else the itinerary is removed (`no-drt-available`).
    - **Egress / other:** no estimate removes the itinerary.
-   - Fix temporal overlaps (§11), add the cost delta (new DRT cost − old leg cost; for a before-RAPTOR access, its old cost and wait before the pickup), then build the **final legs** (below).
+   - Fix temporal overlaps (§11), add the cost delta (new DRT cost − old car leg cost − the cost of the street walks next to it, which the final legs replace by the provider's walks, so each walk is counted once; for a before-RAPTOR access, whose walks were already the provider's: its old cost and wait before the pickup), then build the **final legs** (below).
    - **Arrive-by:** an itinerary that ends after the requested time is removed with the tag `drt-arrives-late` (F3), before ranking and cropping.
 
 **The walk to the platform** is not known before the estimate. It is the before-RAPTOR estimate's `dropoff_walking_seconds` for the same station (leave-at), else the street walk between the car leg and the first transit leg. When the answer's own walk is longer than the guess and misses the train, leave-at keeps the before-RAPTOR estimate if it connects; otherwise (and always in arrive-by) the itinerary is removed rather than offering a missed train.
@@ -542,7 +542,7 @@ When the direct mode is DRT (`modes.direct: [DRT]`), the router also produces do
 1. **Direct street router** runs A* with CAR mode from origin to destination
 2. **Before the filter chain**, `shiftDirectDrtItineraries()` processes each direct itinerary:
    - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`, in both modes **from the itinerary's origin to its destination**, as the access re-timing asks (§6, F2). The provider's walks are then the whole walks the final legs show:
-     - **leave-at**: by pickup at the requested time. The wait from the requested time until the vehicle comes (after the provider's walk to the pickup) is charged in the cost. The final legs show no wait: the walk starts at pickup − walk;
+     - **leave-at**: by pickup at the requested time. The passenger leaves in time for the pickup (pickup − walk) and no wait is charged: OTP charges no wait before a transit itinerary's first departure, and the access re-timing (F4) charges none either;
      - **arrive-by**: by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing: the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
    - An answer without a pickup or drop-off time is no answer: that direct itinerary is discarded (no times are invented) and the rest of the search goes on
    - Creates a DRTLeg with real times and computed generalized cost
@@ -565,16 +565,17 @@ Direct DRT itineraries are shifted before the filter chain (not inside it) becau
 
 ### Walk-Only Competition
 
-Walk-only itineraries are **not** removed when DRT is the direct mode. This was an intentional change: walk should compete naturally with DRT. For short distances, walking may be faster and cheaper than waiting for a DRT vehicle.
+Walk-only itineraries are **not** removed when DRT is the direct mode. This was an intentional change: walk should compete naturally with DRT. For short distances, walking may arrive sooner than waiting for a DRT vehicle.
 
 ```
 Example:
   Origin to destination: 400m
-  Walk: 5 min, cost = 600 (300s * 2.0 walkReluctance)
-  DRT: 2 min ride + 90s walk + 8 min wait at the pickup point,
-       cost = 780 (90s * 2.0 walk + 480s * 1.0 wait + 120s * 1.0 ride, formula in §9)
-  -> Walk wins on cost, DRT wins on ride comfort
-  -> Both offered to user
+  Walk: 5 min, cost = 600 (300s * 2.0 walkReluctance), arrives 5 min after the requested time
+  DRT: the vehicle comes 8 min after the requested time; the passenger leaves 90 s before it,
+       walks 90 s, rides 2 min: arrives 10 min after the requested time,
+       cost = 300 (90s * 2.0 walk + 120s * 1.0 ride, formula in §9; no wait is charged)
+  -> Walk arrives first, DRT costs less
+  -> Which of the two is returned is decided by the filter chain (§12)
 ```
 
 ---
@@ -653,7 +654,7 @@ HTTP timeout: **60 seconds**.
 
 | Field | Usage in OTP |
 |-------|-------------|
-| `user_expected_pickup_time` | Vehicle pickup time. Access legs: DRTLeg start time (minus pickup walking). Egress and direct legs: end of the wait inside the leg (§9) |
+| `user_expected_pickup_time` | Vehicle pickup time. Access and direct legs: DRTLeg start time (minus pickup walking). Egress legs: end of the wait inside the leg (§9) |
 | `user_expected_dropoff_time` | DRTLeg end time (plus dropoff walking) |
 | `pickup_walking_seconds` | Walk time from origin/station to vehicle pickup point |
 | `dropoff_walking_seconds` | Walk time from vehicle dropoff to destination/station |
@@ -753,7 +754,7 @@ totalDuration = 120 + 240 + 600 + 60 = 1020 seconds
 
 Compare with original A* car estimate for same path: 350 cost-seconds (based on OSM speeds, no waiting).
 
-Cost delta = 1200 - 350 = +850 cost-seconds added to itinerary's total cost.
+Cost delta = 1200 - 350 - the cost of the street walks next to the car leg (the final legs replace them by the provider's walks, which the 1200 counts) added to itinerary's total cost.
 
 ### Why Different Reluctances for Walk vs Ride vs Wait
 
@@ -769,13 +770,11 @@ The DRTLeg includes walking time in its start/end times:
 ```
 DRTLeg.endTime   = user_expected_dropoff_time + dropoff_walking_seconds
 
-Access legs (three-argument constructor, no waiting inside the leg):
+Access and direct legs (three-argument constructor, no waiting inside the leg):
 DRTLeg.startTime = user_expected_pickup_time - pickup_walking_seconds
 
-Egress and direct legs (four-argument constructor, waiting inside the leg):
-DRTLeg.startTime = legStartTime
-                   egress: the start time of the car leg it replaces
-                   direct: the requested departure time (request.dateTime())
+Egress legs (four-argument constructor, waiting inside the leg):
+DRTLeg.startTime = legStartTime = the start time of the car leg it replaces
 ```
 
 This means the leg represents the full door-to-vehicle-to-door experience, not just the ride portion.
@@ -1216,20 +1215,21 @@ Direct DRT Shifting:
     pickup_walking: 45s
     dropoff_walking: 20s
 
-  The leg starts at the requested departure; the vehicle picks up 600s later.
-  waiting = 600 - 45 = 555s (at the pickup point, after the 45s walk)
-  DRT cost = (45 + 20) * 2.0 + 555 * 1.0 + 90 * 1.0 = 775 cost-seconds (formula in §9)
-  DRT total time = 45s walk + 555s wait + 90s ride + 20s walk = 710s (11.8 min)
+  The vehicle picks up 600s after the requested departure; the passenger leaves 45s before
+  it (555s after the requested departure), so there is no wait and none is charged (§7).
+  DRT cost = (45 + 20) * 2.0 + 90 * 1.0 = 220 cost-seconds (formula in §9)
+  DRT trip = 45s walk + 90s ride + 20s walk = 155s, arriving 710s (11.8 min) after the
+  requested departure
 
 Walk itinerary:
   Walk cost = 360s * 2.0 = 720 cost-seconds
   Walk total time = 6 min
 
 Filter chain comparison:
-  Walk: 6 min, 720 cost
-  DRT: 11.8 min, 775 cost (no access/egress penalty applies, §10)
+  Walk: arrives 6 min after the requested departure, 720 cost
+  DRT: arrives 11.8 min after it, 220 cost (no access/egress penalty applies, §10)
 
-  Walk wins on time (6 min vs 11.8 min) and on cost (720 vs 775)
+  Walk arrives first (6 min vs 11.8 min); DRT costs less (220 vs 720)
   Which of the two is returned is decided by the filter chain (§12)
 ```
 

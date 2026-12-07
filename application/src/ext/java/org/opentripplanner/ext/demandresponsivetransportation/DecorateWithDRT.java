@@ -210,7 +210,7 @@ public class DecorateWithDRT implements ItineraryListFilter {
     for (var leg : allLegs) {
       var decorated = decorateLegFromEstimates(i, leg, allLegs, estimates);
       if (decorated != leg && position(leg, allLegs) != Position.OTHER) {
-        costDelta += costDelta(leg, decorated);
+        costDelta += costDelta(leg, decorated, allLegs);
       }
       decoratedLegs.add(decorated);
       if (i.isFlaggedForDeletion()) {
@@ -443,9 +443,12 @@ public class DecorateWithDRT implements ItineraryListFilter {
   /**
    * The change of generalized cost when a leg is replaced by its DRT leg: the DRT leg's cost
    * minus what the itinerary carried for the leg. An access estimated before RAPTOR carried its
-   * waiting at the pickup (at the requested time) too; a car leg carried its street cost.
+   * waiting at the pickup (at the requested time) too, and its walks were already the provider's.
+   * A car leg carried its street cost, and the street walks next to it carried theirs: the final
+   * legs replace those walks by the provider's, which the DRT leg's cost counts, so they are
+   * taken off too and each walk is counted once.
    */
-  private int costDelta(Leg original, Leg decorated) {
+  private int costDelta(Leg original, Leg decorated, List<Leg> legs) {
     if (!(decorated instanceof DRTLeg drt)) {
       return 0;
     }
@@ -458,7 +461,11 @@ public class DecorateWithDRT implements ItineraryListFilter {
       );
       return drt.getGeneralizedCost() - (before.getGeneralizedCost() + (int) waitingBefore);
     }
-    return drt.getGeneralizedCost() - original.getGeneralizedCost();
+    return (
+      drt.getGeneralizedCost() -
+      original.getGeneralizedCost() -
+      DrtFinalLegs.replacedWalkCost(legs, legs.indexOf(original))
+    );
   }
 
   /**

@@ -16,6 +16,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import javax.annotation.Nullable;
 import org.opentripplanner.ext.demandresponsivetransportation.DemandResponsiveTransportationService;
+import org.opentripplanner.ext.demandresponsivetransportation.DrtFinalLegs;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtIoExecutor;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtLogContext;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtRequestContext;
@@ -47,7 +48,6 @@ import org.opentripplanner.routing.error.RoutingValidationException;
 import org.opentripplanner.routing.framework.DebugTimingAggregator;
 import org.opentripplanner.service.paging.PagingService;
 import org.opentripplanner.standalone.api.OtpServerRequestContext;
-import org.opentripplanner.street.search.TraverseMode;
 import org.opentripplanner.transit.model.network.grouppriority.TransitGroupPriorityService;
 import org.opentripplanner.utils.time.ServiceDateUtils;
 import org.slf4j.Logger;
@@ -355,10 +355,10 @@ public class RoutingWorker {
    * final legs show, and they replace the street walks next to the car leg in the cost too.
    * Leave-at asks it by pickup at the requested time. Arrive-by asks it by its latest dropoff, the
    * requested arrival minus the walk from the dropoff to the destination. That walk is OTP's
-   * street walk after the car leg (no estimate exists before this ask). The passenger then leaves
-   * in time for the pickup (no wait), and the legs before the ride move with it. Whether the
-   * answer still arrives by the requested time is the decoration's real-answer check (F3): an
-   * itinerary that ends late is removed there.
+   * street walk after the car leg (no estimate exists before this ask). In both modes the
+   * passenger leaves in time for the pickup (no wait is charged), and the legs before the ride
+   * move with it. Whether an arrive-by answer still arrives by the requested time is the
+   * decoration's real-answer check (F3): an itinerary that ends late is removed there.
    *
    * @return the updated itinerary, or {@code null} if DRT is not available for this trip: no
    *         answer, or an answer without its pickup or dropoff time (no times are invented).
@@ -434,28 +434,16 @@ public class RoutingWorker {
           return null;
         }
 
-        // Leave-at: the user departs at request.dateTime(), and waits at the pickup point until
-        // the vehicle comes. Arrive-by: the user leaves in time for the pickup, without a wait.
-        var legStartTime = request.dateTime().atZone(sl.getStartTime().getZone());
-        long waitingSeconds = latestDropoff != null
-          ? 0
-          : DRTLeg.computeWaitingSeconds(drtResponse, legStartTime);
-        int legCost = DRTLeg.computeGeneralizedCost(
-          drtResponse,
-          walkReluctance,
-          carReluctance,
-          waitingSeconds,
-          1.0 // waitReluctance, same as transit wait
-        );
-        costDelta += legCost - sl.getGeneralizedCost() - adjacentWalkCost(allLegs, index);
-        updatedLegs.add(
-          latestDropoff != null
-            ? new DRTLeg(sl, drtResponse, legCost)
-            : new DRTLeg(sl, drtResponse, legCost, legStartTime)
-        );
+        // The passenger leaves in time for the pickup, in both modes: no wait is charged, as
+        // OTP charges none before a transit itinerary's first departure and the access
+        // re-timing charges none either.
+        int legCost = DRTLeg.computeGeneralizedCost(drtResponse, walkReluctance, carReluctance);
+        costDelta +=
+          legCost - sl.getGeneralizedCost() - DrtFinalLegs.replacedWalkCost(allLegs, index);
+        updatedLegs.add(new DRTLeg(sl, drtResponse, legCost));
 
         LOG.info(
-          "[DRT] direct decoration | from=({},{}) → ({},{}) | {}={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s | waitingSeconds={}s | cost={}",
+          "[DRT] direct decoration | from=({},{}) → ({},{}) | {}={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s | cost={}",
           sl.getFrom().coordinate.latitude(),
           sl.getFrom().coordinate.longitude(),
           sl.getTo().coordinate.latitude(),
@@ -468,7 +456,6 @@ public class RoutingWorker {
           drtResponse.dropoff_walking_seconds() != null
             ? drtResponse.dropoff_walking_seconds()
             : 0L,
-          waitingSeconds,
           legCost
         );
       } else {
@@ -476,11 +463,9 @@ public class RoutingWorker {
       }
     }
 
-    // Arrive-by: the legs before the ride end when it starts (the passenger leaves later or
-    // earlier than the street search guessed).
-    if (request.arriveBy()) {
-      updatedLegs = alignLegsBeforeFirstDrtLeg(updatedLegs);
-    }
+    // The legs before the ride end when it starts (the passenger leaves later or earlier than
+    // the street search guessed).
+    updatedLegs = alignLegsBeforeFirstDrtLeg(updatedLegs);
 
     // Fix temporal overlaps: if the DRT leg times push into adjacent walk legs, shift them.
     updatedLegs = fixTemporalOverlaps(updatedLegs);
@@ -503,25 +488,6 @@ public class RoutingWorker {
       walk += Math.max(0, legs.get(j).getDuration().toSeconds());
     }
     return walk;
-  }
-
-  /**
-   * The cost of the street walks right before and after a car leg: the final legs replace them by
-   * the provider's walks, which the DRT leg's cost already counts.
-   */
-  private static int adjacentWalkCost(List<Leg> legs, int carLegIndex) {
-    int cost = 0;
-    for (int j : new int[] { carLegIndex - 1, carLegIndex + 1 }) {
-      if (
-        j >= 0 &&
-        j < legs.size() &&
-        legs.get(j) instanceof StreetLeg walk &&
-        walk.getMode() == TraverseMode.WALK
-      ) {
-        cost += walk.getGeneralizedCost();
-      }
-    }
-    return cost;
   }
 
   /** Each leg before the first DRT leg is moved to end where the next one starts. */
