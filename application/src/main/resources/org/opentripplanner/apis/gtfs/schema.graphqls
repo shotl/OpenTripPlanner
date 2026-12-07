@@ -3718,6 +3718,16 @@ enum RouteAlertType {
 
 enum RoutingErrorCode {
   """
+  The demand-responsive transportation (DRT) provider failed the request. The `description` of
+  the error is the provider's reason code when it refused the request (for example an unknown
+  user, area or ride type), or `technical` when it could not answer (an error, a timeout, an
+  unreadable answer). Itineraries that need no DRT estimate are still returned.
+    
+  A leg the provider refuses on its own (no vehicle at that time) is not an error: that leg has
+  no DRT.
+  """
+  DRT_ESTIMATE_FAILED
+  """
   The specified location is not close to any streets or transit stops currently loaded into the
   system, even though it is generally within its bounds.
     

@@ -1809,6 +1809,8 @@ enum ReportType {
 }
 
 enum RoutingErrorCode {
+  "The demand-responsive transportation provider failed the request. The description is the provider's reason code when it refused the request, or 'technical'. Itineraries that need no estimate are still returned."
+  drtEstimateFailed
   "The specified location is not close to any streets or transit stops"
   locationNotFound
   "No stops are reachable from the location specified. You can try searching using a different access or egress mode"

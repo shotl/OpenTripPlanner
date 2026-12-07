@@ -285,6 +285,11 @@ public class EnumTypes {
   public static final GraphQLEnumType ROUTING_ERROR_CODE = GraphQLEnumType.newEnum()
     .name("RoutingErrorCode")
     .value(
+      "drtEstimateFailed",
+      RoutingErrorCode.DRT_ESTIMATE_FAILED,
+      "The demand-responsive transportation provider failed the request. The description is the provider's reason code when it refused the request, or 'technical'. Itineraries that need no estimate are still returned."
+    )
+    .value(
       "locationNotFound",
       RoutingErrorCode.LOCATION_NOT_FOUND,
       "The specified location is not close to any streets or transit stops"

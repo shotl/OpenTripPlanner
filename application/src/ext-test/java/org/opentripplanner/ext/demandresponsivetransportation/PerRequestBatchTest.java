@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
@@ -168,5 +169,100 @@ class PerRequestBatchTest {
     assertNull(answers.get(1));
     assertEquals("e2", answers.get(2).id());
     assertSame(answers.get(2), answers.get(3));
+  }
+
+  /** A delegate whose batches fail the request, answering the first leg only. */
+  private static final class Failing extends Recording {
+
+    private final DrtEstimateFailure failure;
+
+    Failing(DrtEstimateFailure failure) {
+      this.failure = failure;
+    }
+
+    @Override
+    public List<ShotlArrivalEstimateResponse> arrivalTimesBatch(
+      String paxAppId,
+      String areaId,
+      String userId,
+      String rideType,
+      int regularPassengers,
+      int wheelchairPassengers,
+      DrtRequestContext context,
+      List<PassengerFareType> passengerFareType,
+      boolean pickupShift,
+      String acceptLanguage,
+      String requestId,
+      String areaTimezone,
+      List<DrtEstimateItem> items
+    ) {
+      var answers = new ArrayList<>(
+        super.arrivalTimesBatch(
+          paxAppId,
+          areaId,
+          userId,
+          rideType,
+          regularPassengers,
+          wheelchairPassengers,
+          context,
+          passengerFareType,
+          pickupShift,
+          acceptLanguage,
+          requestId,
+          areaTimezone,
+          items
+        )
+      );
+      for (int i = 1; i < answers.size(); i++) {
+        answers.set(i, null);
+      }
+      throw new DrtEstimateFailedException(failure, answers, null);
+    }
+  }
+
+  /**
+   * F7: a failed request answers the legs it still got, remembers the failure for the routing,
+   * and does not ask again for the legs it already asked.
+   */
+  @Test
+  void remembersAFailedRequestAndAnswersWhatItGot() {
+    var delegate = new Failing(DrtEstimateFailure.technical());
+    var cache = new PerRequestDemandResponsiveTransportationService(delegate);
+
+    var answers = ask(cache, List.of(to(41.40), to(41.41)));
+    ask(cache, List.of(to(41.40), to(41.41)));
+
+    assertEquals("e0", answers.get(0).id());
+    assertNull(answers.get(1));
+    assertEquals(List.of(2), delegate.batchSizes, "the failed legs are not asked again");
+    assertEquals(Optional.of(DrtEstimateFailure.technical()), cache.estimateFailure());
+  }
+
+  /** A refusal names what the caller can change, so it wins over a technical failure. */
+  @Test
+  void aRefusalWinsOverATechnicalFailure() {
+    assertEquals(
+      DrtEstimateFailure.refused("resource-not-found"),
+      DrtEstimateFailure.worse(
+        DrtEstimateFailure.technical(),
+        DrtEstimateFailure.refused("resource-not-found")
+      )
+    );
+    assertEquals(
+      DrtEstimateFailure.refused("a"),
+      DrtEstimateFailure.worse(DrtEstimateFailure.refused("a"), DrtEstimateFailure.refused("b"))
+    );
+    assertEquals(DrtEstimateFailure.technical(), DrtEstimateFailure.refused(null));
+  }
+
+  /** One leg without an estimate is no failure of the request. */
+  @Test
+  void aLegWithoutAnEstimateIsNoFailure() {
+    var cache = new PerRequestDemandResponsiveTransportationService(new Recording());
+
+    var answers = ask(cache, List.of(to(41.40), to(41.41)));
+
+    assertNull(answers.get(1));
+    assertEquals(Optional.empty(), cache.estimateFailure());
   }
 }

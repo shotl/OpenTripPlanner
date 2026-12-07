@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
 import org.opentripplanner.routing.api.request.PassengerFareType;
@@ -22,6 +23,9 @@ import org.slf4j.LoggerFactory;
  * Instances are created inside
  * {@link org.opentripplanner.standalone.server.DefaultServerRequestContext}, which is
  * {@code @HttpRequestScoped}, so the cache is garbage-collected after each request.
+ * <p>
+ * It also remembers why the provider failed the request, if it did ({@link #estimateFailure()}):
+ * the legs of a failed call are answered null, and the routing reports the failure.
  */
 public class PerRequestDemandResponsiveTransportationService
   implements DemandResponsiveTransportationService {
@@ -38,6 +42,9 @@ public class PerRequestDemandResponsiveTransportationService
     DrtEstimateRequest,
     Optional<ShotlArrivalEstimateResponse>
   > cache = new ConcurrentHashMap<>();
+
+  /** Why the provider failed this request, once a call failed (spec intermodal-fixes F7). */
+  private final AtomicReference<DrtEstimateFailure> failure = new AtomicReference<>();
 
   public PerRequestDemandResponsiveTransportationService(
     DemandResponsiveTransportationService delegate
@@ -89,25 +96,76 @@ public class PerRequestDemandResponsiveTransportationService
       return cached.orElse(null);
     }
 
-    var response = delegate.arrivalTimes(
+    ShotlArrivalEstimateResponse response;
+    try {
+      response = delegate.arrivalTimes(
+        paxAppId,
+        areaId,
+        userId,
+        rideType,
+        fromCoordinate,
+        toCoordinate,
+        regularPassengers,
+        wheelchairPassengers,
+        desiredPickupTime,
+        context,
+        passengerFareType,
+        pickupShift,
+        acceptLanguage,
+        requestId,
+        areaTimezone
+      );
+    } catch (DrtEstimateFailedException e) {
+      record(e);
+      response = null;
+    }
+    cache.put(cacheKey, Optional.ofNullable(response));
+    return response;
+  }
+
+  @Override
+  public ShotlArrivalEstimateResponse arrivalTimesByDropoff(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    var item = DrtEstimateItem.byDropoff(fromCoordinate, toCoordinate, desiredDropoffTime);
+    return arrivalTimesBatch(
       paxAppId,
       areaId,
       userId,
       rideType,
-      fromCoordinate,
-      toCoordinate,
       regularPassengers,
       wheelchairPassengers,
-      desiredPickupTime,
       context,
       passengerFareType,
-      pickupShift,
+      // as the decoration asks its batch, dropoff items included
+      true,
       acceptLanguage,
       requestId,
-      areaTimezone
-    );
-    cache.put(cacheKey, Optional.ofNullable(response));
-    return response;
+      areaTimezone,
+      List.of(item)
+    ).get(0);
+  }
+
+  @Override
+  public Optional<DrtEstimateFailure> estimateFailure() {
+    return Optional.ofNullable(failure.get());
+  }
+
+  private void record(DrtEstimateFailedException e) {
+    failure.accumulateAndGet(e.failure(), DrtEstimateFailure::worse);
   }
 
   /**
@@ -147,21 +205,27 @@ public class PerRequestDemandResponsiveTransportationService
       }
     }
     if (!misses.isEmpty()) {
-      var answers = delegate.arrivalTimesBatch(
-        paxAppId,
-        areaId,
-        userId,
-        rideType,
-        regularPassengers,
-        wheelchairPassengers,
-        context,
-        passengerFareType,
-        pickupShift,
-        acceptLanguage,
-        requestId,
-        areaTimezone,
-        new ArrayList<>(misses.values())
-      );
+      List<ShotlArrivalEstimateResponse> answers;
+      try {
+        answers = delegate.arrivalTimesBatch(
+          paxAppId,
+          areaId,
+          userId,
+          rideType,
+          regularPassengers,
+          wheelchairPassengers,
+          context,
+          passengerFareType,
+          pickupShift,
+          acceptLanguage,
+          requestId,
+          areaTimezone,
+          new ArrayList<>(misses.values())
+        );
+      } catch (DrtEstimateFailedException e) {
+        record(e);
+        answers = e.partial();
+      }
       int k = 0;
       for (var key : misses.keySet()) {
         var answer = k < answers.size() ? answers.get(k) : null;

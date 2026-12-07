@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -40,6 +41,7 @@ import org.opentripplanner.routing.algorithm.raptoradapter.router.street.DirectS
 import org.opentripplanner.routing.api.request.RouteRequest;
 import org.opentripplanner.routing.api.request.StreetMode;
 import org.opentripplanner.routing.api.response.RoutingError;
+import org.opentripplanner.routing.api.response.RoutingErrorCode;
 import org.opentripplanner.routing.api.response.RoutingResponse;
 import org.opentripplanner.routing.error.RoutingValidationException;
 import org.opentripplanner.routing.framework.DebugTimingAggregator;
@@ -174,6 +176,9 @@ public class RoutingWorker {
       filteredItineraries = filterChain.filter(itineraries);
       routingErrors.addAll(filterChain.getRoutingErrors());
     }
+    routingErrors.addAll(
+      drtEstimateFailures(serverContext.demandResponsiveTransportationServices())
+    );
 
     if (LOG.isDebugEnabled()) {
       LOG.debug(
@@ -285,6 +290,25 @@ public class RoutingWorker {
       debugTimingAggregator.finishedDirectStreetRouter();
     }
     return null;
+  }
+
+  /**
+   * A routing error for each DRT provider that failed this request (refused it, or could not
+   * answer), next to the itineraries that need no estimate (spec intermodal-fixes F7). A leg the
+   * provider refused on its own is not a failure.
+   */
+  static List<RoutingError> drtEstimateFailures(
+    @Nullable List<DemandResponsiveTransportationService> services
+  ) {
+    if (services == null) {
+      return List.of();
+    }
+    return services
+      .stream()
+      .map(DemandResponsiveTransportationService::estimateFailure)
+      .flatMap(Optional::stream)
+      .map(f -> new RoutingError(RoutingErrorCode.DRT_ESTIMATE_FAILED, null, f.description()))
+      .toList();
   }
 
   /**

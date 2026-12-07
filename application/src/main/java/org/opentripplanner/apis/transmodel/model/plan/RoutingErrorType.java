@@ -8,6 +8,7 @@ import graphql.schema.GraphQLFieldDefinition;
 import graphql.schema.GraphQLNonNull;
 import graphql.schema.GraphQLObjectType;
 import org.opentripplanner.apis.support.mapping.PlannerErrorMapper;
+import org.opentripplanner.routing.api.response.RoutingError;
 
 public class RoutingErrorType {
 
@@ -38,7 +39,12 @@ public class RoutingErrorType {
             "A textual description of why the search failed. The clients are expected to have their own translations based on the code, for user visible error messages."
           )
           .type(new GraphQLNonNull(Scalars.GraphQLString))
-          .dataFetcher(env -> PlannerErrorMapper.mapMessage(env.getSource()).message.get())
+          .dataFetcher(env -> {
+            RoutingError error = env.getSource();
+            return error.description != null
+              ? error.description
+              : PlannerErrorMapper.mapMessage(error).message.get();
+          })
           .build()
       )
       .build();

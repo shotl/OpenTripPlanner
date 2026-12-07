@@ -2,7 +2,9 @@ package org.opentripplanner.ext.demandresponsivetransportation;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
 import org.opentripplanner.routing.api.request.PassengerFareType;
@@ -79,7 +81,12 @@ public interface DemandResponsiveTransportationService {
    * null where a leg has no estimate.
    * <p>
    * The default asks for each leg on its own, concurrently on the DRT I/O pool, which is what the
-   * callers did before batches existed.
+   * callers did before batches existed. A leg whose call fails the request is answered null and
+   * the others are still asked; the batch then throws {@link DrtEstimateFailedException} with the
+   * answers it got.
+   *
+   * @throws DrtEstimateFailedException when the provider failed the request (not when it only
+   *                                    refused some legs)
    */
   default List<ShotlArrivalEstimateResponse> arrivalTimesBatch(
     String paxAppId,
@@ -97,49 +104,104 @@ public interface DemandResponsiveTransportationService {
     List<DrtEstimateItem> items
   ) {
     var io = DrtIoExecutor.getInstance();
+    var failure = new AtomicReference<DrtEstimateFailure>();
     var futures = items
       .stream()
       .map(item ->
         CompletableFuture.supplyAsync(
-          () ->
-            item.byDropoffTime()
-              ? arrivalTimesByDropoff(
+          () -> {
+            try {
+              return estimateOne(
+                item,
                 paxAppId,
                 areaId,
                 userId,
                 rideType,
-                item.from(),
-                item.to(),
                 regularPassengers,
                 wheelchairPassengers,
-                item.dropoffTime(),
-                context,
-                passengerFareType,
-                acceptLanguage,
-                requestId,
-                areaTimezone
-              )
-              : arrivalTimes(
-                paxAppId,
-                areaId,
-                userId,
-                rideType,
-                item.from(),
-                item.to(),
-                regularPassengers,
-                wheelchairPassengers,
-                item.pickupTime(),
                 context,
                 passengerFareType,
                 pickupShift,
                 acceptLanguage,
                 requestId,
                 areaTimezone
-              ),
+              );
+            } catch (DrtEstimateFailedException e) {
+              failure.accumulateAndGet(e.failure(), DrtEstimateFailure::worse);
+              return null;
+            }
+          },
           io
         )
       )
       .toList();
-    return futures.stream().map(CompletableFuture::join).toList();
+    List<ShotlArrivalEstimateResponse> answers = futures
+      .stream()
+      .map(CompletableFuture::join)
+      .toList();
+    if (failure.get() != null) {
+      throw new DrtEstimateFailedException(failure.get(), answers, null);
+    }
+    return answers;
+  }
+
+  /** One item of a batch asked on its own: by its dropoff time, or by its pickup time. */
+  private ShotlArrivalEstimateResponse estimateOne(
+    DrtEstimateItem item,
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    int regularPassengers,
+    int wheelchairPassengers,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    boolean pickupShift,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    return item.byDropoffTime()
+      ? arrivalTimesByDropoff(
+        paxAppId,
+        areaId,
+        userId,
+        rideType,
+        item.from(),
+        item.to(),
+        regularPassengers,
+        wheelchairPassengers,
+        item.dropoffTime(),
+        context,
+        passengerFareType,
+        acceptLanguage,
+        requestId,
+        areaTimezone
+      )
+      : arrivalTimes(
+        paxAppId,
+        areaId,
+        userId,
+        rideType,
+        item.from(),
+        item.to(),
+        regularPassengers,
+        wheelchairPassengers,
+        item.pickupTime(),
+        context,
+        passengerFareType,
+        pickupShift,
+        acceptLanguage,
+        requestId,
+        areaTimezone
+      );
+  }
+
+  /**
+   * Why the provider failed this request, if it did: set by the per-request service once a call
+   * fails, so the routing can report it next to the itineraries that need no estimate.
+   */
+  default Optional<DrtEstimateFailure> estimateFailure() {
+    return Optional.empty();
   }
 }

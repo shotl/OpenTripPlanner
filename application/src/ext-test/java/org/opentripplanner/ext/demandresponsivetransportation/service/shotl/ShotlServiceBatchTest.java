@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -19,6 +20,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.opentripplanner.ext.demandresponsivetransportation.DrtEstimateFailedException;
+import org.opentripplanner.ext.demandresponsivetransportation.DrtEstimateFailure;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtEstimateItem;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtRequestContext;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
@@ -29,7 +32,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * The batch call to Shotl rides against a local HTTP stub: one request per batch, results mapped
- * back by key, a 404 falling back to single calls and a failed batch leaving every leg empty.
+ * back by key, a 404 falling back to single calls, and a failed request (refused or technical)
+ * told apart from a refused leg (spec intermodal-fixes F7).
  */
 class ShotlServiceBatchTest {
 
@@ -44,6 +48,8 @@ class ShotlServiceBatchTest {
   private final List<String> singleRequestIds = new CopyOnWriteArrayList<>();
   private final List<String> batchAreaTimezones = new CopyOnWriteArrayList<>();
   private final List<String> singleAreaTimezones = new CopyOnWriteArrayList<>();
+  private int singleStatus = 200;
+  private String singleBody = null;
 
   @AfterEach
   void stop() {
@@ -76,8 +82,12 @@ class ShotlServiceBatchTest {
         String.valueOf(exchange.getRequestHeaders().getFirst("X-Area-Timezone"))
       );
       var bytes =
-        ("{\"success\":true,\"data\":" + estimate("single") + "}").getBytes(StandardCharsets.UTF_8);
-      exchange.sendResponseHeaders(200, bytes.length);
+        (singleBody != null
+            ? singleBody
+            : "{\"success\":true,\"data\":" + estimate("single") + "}").getBytes(
+            StandardCharsets.UTF_8
+          );
+      exchange.sendResponseHeaders(singleStatus, bytes.length);
       exchange.getResponseBody().write(bytes);
       exchange.close();
     });
@@ -324,31 +334,114 @@ class ShotlServiceBatchTest {
     assertEquals(List.of("quote-2", "null"), singleRequestIds);
   }
 
+  /** F7: a batch answering 500 is a technical failure, and every leg of it has no estimate. */
   @Test
-  void leavesEveryLegEmptyWhenTheBatchFails() throws IOException {
+  void aFailedBatchIsATechnicalFailureWithEveryLegEmpty() throws IOException {
     var service = start(500, "{\"error\":\"boom\"}");
 
-    var answers = batch(service, 3);
+    var failed = assertThrows(DrtEstimateFailedException.class, () -> batch(service, 3));
 
     assertEquals(1, batchCalls.get());
     assertEquals(0, singleCalls.get(), "no retry leg by leg");
-    assertEquals(3, answers.size());
-    answers.forEach(a -> assertNull(a));
+    assertEquals(DrtEstimateFailure.technical(), failed.failure());
+    assertEquals(3, failed.partial().size());
+    failed.partial().forEach(a -> assertNull(a));
   }
 
+  /**
+   * F7: rides answers an unknown user with a 404 and its code: the request is refused with that
+   * code, and batches stay on.
+   */
   @Test
-  void keepsBatchesOnWhenRidesAnswersItsOwnNotFound() throws IOException {
+  void anUnknownUserRefusesTheRequestWithRidesCodeAndKeepsBatchesOn() throws IOException {
     var service = start(
       404,
       "{\"error\":{\"message\":\"user not found\",\"code\":\"resource-not-found\"}}"
     );
 
-    var answers = batch(service, 3);
-    batch(service, 2);
+    var failed = assertThrows(DrtEstimateFailedException.class, () -> batch(service, 3));
+    assertThrows(DrtEstimateFailedException.class, () -> batch(service, 2));
 
     assertEquals(2, batchCalls.get(), "an unknown user does not switch batches off");
     assertEquals(0, singleCalls.get());
-    answers.forEach(a -> assertNull(a));
+    assertEquals(new DrtEstimateFailure(true, "resource-not-found"), failed.failure());
+    failed.partial().forEach(a -> assertNull(a));
+  }
+
+  /** F7: a whole batch refused with a reason (HTTP 200) is a refusal of the request. */
+  @Test
+  void aBatchRefusedWithAReasonRefusesTheRequest() throws IOException {
+    var service = start(
+      200,
+      "{\"success\":false,\"reason\":{\"code\":\"area-not-providing-service\",\"message\":\"x\"}}"
+    );
+
+    var failed = assertThrows(DrtEstimateFailedException.class, () -> batch(service, 2));
+
+    assertEquals(new DrtEstimateFailure(true, "area-not-providing-service"), failed.failure());
+  }
+
+  /** F7: one refused item in a 200 batch is no failure: that leg just has no estimate. */
+  @Test
+  void oneRefusedItemIsNoFailure() throws IOException {
+    var service = start(
+      200,
+      "{\"success\":true,\"data\":{\"results\":[" +
+      "{\"key\":\"0\",\"success\":false,\"reason\":{\"code\":\"no-online-vehicles-available\"}}," +
+      "{\"key\":\"1\",\"success\":true,\"data\":" +
+      estimate("e1") +
+      "}]}}"
+    );
+
+    var answers = batch(service, 2);
+
+    assertNull(answers.get(0));
+    assertEquals("e1", answers.get(1).id());
+  }
+
+  /** F7 on the single route: a 4xx refuses the request, a refused leg is null, a 5xx technical. */
+  @Test
+  void aSingleCallTellsARefusedRequestFromARefusedLegAndATechnicalFailure() throws IOException {
+    var service = start(200, "{}");
+
+    singleStatus = 404;
+    singleBody = "{\"error\":{\"code\":\"user-not-found\",\"message\":\"x\",\"tag\":\"t\"}}";
+    var refused = assertThrows(DrtEstimateFailedException.class, () -> single(service, null));
+    assertEquals(new DrtEstimateFailure(true, "user-not-found"), refused.failure());
+
+    singleStatus = 200;
+    singleBody = "{\"success\":false,\"reason\":{\"code\":\"desired-ride-out-of-hours\"}}";
+    assertNull(single(service, null), "a refused leg is no failure");
+
+    singleStatus = 503;
+    singleBody = "unavailable";
+    var technical = assertThrows(DrtEstimateFailedException.class, () -> single(service, null));
+    assertEquals(DrtEstimateFailure.technical(), technical.failure());
+
+    singleStatus = 400;
+    singleBody = "not json";
+    var unreadable = assertThrows(DrtEstimateFailedException.class, () -> single(service, null));
+    assertEquals(DrtEstimateFailure.technical(), unreadable.failure(), "no code to report");
+  }
+
+  @Test
+  void readsRidesReasonCodeFromTheBodyOfAFailedCall() {
+    assertEquals(
+      "resource-not-found",
+      ShotlService.reasonCodeOf(
+        new RuntimeException(
+          "HTTP request failed with status code 404: {\"error\":{\"code\":\"resource-not-found\"}}"
+        )
+      )
+    );
+    assertEquals(
+      "bad-request",
+      ShotlService.reasonCodeOf(
+        new RuntimeException("with status code 400: {\"reason\":{\"code\":\"bad-request\"}}")
+      )
+    );
+    assertNull(ShotlService.reasonCodeOf(new RuntimeException("with status code 400: <html>")));
+    assertNull(ShotlService.reasonCodeOf(new RuntimeException("connection refused")));
   }
 
   @Test

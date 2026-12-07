@@ -4653,6 +4653,7 @@ public class GraphQLTypes {
   }
 
   public enum GraphQLRoutingErrorCode {
+    DRT_ESTIMATE_FAILED,
     LOCATION_NOT_FOUND,
     NO_STOPS_IN_RANGE,
     NO_TRANSIT_CONNECTION,

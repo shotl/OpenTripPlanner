@@ -2,7 +2,6 @@ package org.opentripplanner.ext.demandresponsivetransportation;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -15,7 +14,9 @@ import org.slf4j.LoggerFactory;
 
 /**
  * A base class for demand responsive transportation services that handles logging and error
- * handling for API calls.
+ * handling for API calls. A leg the provider refuses (a business rejection) is answered null; a
+ * failure of the request (a refusal of the request, or a technical failure) throws
+ * {@link DrtEstimateFailedException}, which the per-request service records.
  * <p>
  * Caching is handled externally by {@link PerRequestDemandResponsiveTransportationService}, which
  * wraps instances of this class with a fresh per-request cache to prevent stale results from being
@@ -110,13 +111,7 @@ public abstract class CachingDemandResponsiveTransportationService
       );
       return null;
     } catch (Exception e) {
-      LOG.error(
-        "[DRT] API ERROR | context={} | areaId={} | error={}",
-        context,
-        areaId,
-        e.getMessage()
-      );
-      return null;
+      throw failed(e, context, areaId);
     }
   }
 
@@ -164,13 +159,7 @@ public abstract class CachingDemandResponsiveTransportationService
       );
       return null;
     } catch (Exception e) {
-      LOG.error(
-        "[DRT] API ERROR | context={} | areaId={} | error={}",
-        context,
-        areaId,
-        e.getMessage()
-      );
-      return null;
+      throw failed(e, context, areaId);
     }
   }
 
@@ -224,7 +213,9 @@ public abstract class CachingDemandResponsiveTransportationService
    * One call for the whole batch when the provider serves batches. A provider without the
    * route (404/405) is asked leg by leg instead, and asked for batches again ten minutes later.
    * Any other failure of the batch leaves every leg of the phase without an estimate: retrying
-   * leg by leg would double the load on a provider that is already failing.
+   * leg by leg would double the load on a provider that is already failing. The legs the provider
+   * refuses one by one are answered null; a failure of the whole request throws
+   * {@link DrtEstimateFailedException} (spec intermodal-fixes F7).
    */
   @Override
   public List<ShotlArrivalEstimateResponse> arrivalTimesBatch(
@@ -310,6 +301,20 @@ public abstract class CachingDemandResponsiveTransportationService
         areaTimezone,
         items
       );
+    } catch (ShotlBusinessRejectionException rejection) {
+      // The whole batch refused with a reason (not one leg): the request itself was refused.
+      LOG.warn(
+        "[DRT] BATCH REJECTION | context={} | areaId={} | items={} | code={} | the legs of this phase go without an estimate",
+        context,
+        areaId,
+        items.size(),
+        rejection.getCode()
+      );
+      throw new DrtEstimateFailedException(
+        DrtEstimateFailure.refused(rejection.getCode()),
+        Collections.nCopies(items.size(), null),
+        rejection
+      );
     } catch (Exception e) {
       LOG.error(
         "[DRT] BATCH ERROR | context={} | areaId={} | items={} | error={} | the legs of this phase go without an estimate",
@@ -318,8 +323,38 @@ public abstract class CachingDemandResponsiveTransportationService
         items.size(),
         e.getMessage()
       );
-      return new ArrayList<>(Collections.nCopies(items.size(), null));
+      throw new DrtEstimateFailedException(
+        failureOf(e),
+        Collections.nCopies(items.size(), null),
+        e
+      );
     }
+  }
+
+  /**
+   * The failure of a single call: a refusal of the request with the provider's reason code, or a
+   * technical failure.
+   */
+  private static DrtEstimateFailedException failed(
+    Exception e,
+    DrtRequestContext context,
+    String areaId
+  ) {
+    var failure = failureOf(e);
+    LOG.error(
+      "[DRT] API ERROR | context={} | areaId={} | failure={} | error={}",
+      context,
+      areaId,
+      failure.description(),
+      e.getMessage()
+    );
+    return new DrtEstimateFailedException(failure, e);
+  }
+
+  private static DrtEstimateFailure failureOf(Exception e) {
+    return e instanceof DrtEstimateRefusedException refused
+      ? DrtEstimateFailure.refused(refused.reasonCode())
+      : DrtEstimateFailure.technical();
   }
 
   /**

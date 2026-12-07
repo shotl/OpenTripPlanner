@@ -20,6 +20,7 @@ import static org.opentripplanner.utils.time.TimeUtils.time;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.opentripplanner.ext.demandresponsivetransportation.model.DRTLeg;
@@ -39,7 +40,7 @@ class DecorateWithDRTTest {
   static final int T11_40 = T11_00 + 40 * 60;
 
   /** Answers every batch item with the estimate a function gives, and records what it asked. */
-  static final class FakeService implements DemandResponsiveTransportationService {
+  static class FakeService implements DemandResponsiveTransportationService {
 
     final List<DrtEstimateItem> asked = new ArrayList<>();
     int batches = 0;
@@ -388,5 +389,51 @@ class DecorateWithDRTTest {
     );
 
     assertFalse(result.get(0).isFlaggedForDeletion());
+  }
+
+  /**
+   * F7: a provider that fails the request leaves the DRT itineraries without an estimate, the
+   * walk itinerary is still returned, and the failure is there for the routing to report.
+   */
+  @Test
+  void aFailedRequestRemovesTheDrtItinerariesAndKeepsTheOthers() {
+    var request = request(T11_00, false, 0);
+    var failing = new FakeService(item -> null) {
+      @Override
+      public List<ShotlArrivalEstimateResponse> arrivalTimesBatch(
+        String paxAppId,
+        String areaId,
+        String userId,
+        String rideType,
+        int regularPassengers,
+        int wheelchairPassengers,
+        DrtRequestContext context,
+        List<PassengerFareType> passengerFareType,
+        boolean pickupShift,
+        String acceptLanguage,
+        String requestId,
+        String areaTimezone,
+        List<DrtEstimateItem> items
+      ) {
+        throw new DrtEstimateFailedException(
+          DrtEstimateFailure.refused("resource-not-found"),
+          java.util.Collections.nCopies(items.size(), null),
+          null
+        );
+      }
+    };
+    var service = new PerRequestDemandResponsiveTransportationService(failing);
+    var walk = newItinerary(A, T11_00).walk(600, F).build();
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(carAccess(T11_20, T11_40), walk)
+    );
+
+    assertTrue(result.get(0).isFlaggedForDeletion());
+    assertFalse(result.get(1).isFlaggedForDeletion());
+    assertEquals(
+      Optional.of(DrtEstimateFailure.refused("resource-not-found")),
+      service.estimateFailure()
+    );
   }
 }
