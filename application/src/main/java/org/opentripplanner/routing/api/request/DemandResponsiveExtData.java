@@ -364,11 +364,13 @@ public class DemandResponsiveExtData implements Serializable {
   }
 
   /**
-   * Whether the caller wants the final legs: every DRT leg built as walk, DRT, walk from the
-   * provider's estimate (scheduled places, vehicle times, real walking seconds), with the
-   * estimates asked from the passenger's point and the transit stop. False keeps the
-   * walk + wait + car + walk leg of older callers.
+   * What the caller sent as {@code drt.finalLegs}. Ignored: the final legs (every DRT leg built
+   * as walk, DRT, walk from the provider's estimate) are the only behaviour.
+   *
+   * @deprecated the final legs are always built; the input is accepted so older callers are not
+   * refused, and goes in a later release.
    */
+  @Deprecated
   public boolean finalLegs() {
     return finalLegs;
   }

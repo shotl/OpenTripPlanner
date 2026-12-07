@@ -2,9 +2,7 @@ package org.opentripplanner.ext.demandresponsivetransportation;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -100,9 +98,7 @@ public class DecorateWithDRT implements ItineraryListFilter {
     if (uniqueRequests.isEmpty()) {
       // Nothing left to estimate, but legs the access shifting already estimated still
       // become the final legs.
-      return finalLegs()
-        ? itineraries.stream().map(i -> applyEstimates(i, Map.of())).toList()
-        : itineraries;
+      return itineraries.stream().map(i -> applyEstimates(i, Map.of())).toList();
     }
 
     LOG.info(
@@ -187,22 +183,20 @@ public class DecorateWithDRT implements ItineraryListFilter {
       var fixedLegs = fixTemporalOverlaps(decoratedLegs);
       updateEgressGeneralizedCost(i, allLegs, fixedLegs);
       i.setLegs(fixedLegs);
-      if (finalLegs()) {
-        var extData = request.demandResponsiveExtData();
-        var finals = DrtFinalLegs.build(
-          fixedLegs,
-          extData.accessBufferSeconds(),
-          extData.egressBufferSeconds(),
-          request.preferences().walk().reluctance()
+      var extData = request.demandResponsiveExtData();
+      var finals = DrtFinalLegs.build(
+        fixedLegs,
+        extData != null ? extData.accessBufferSeconds() : 0,
+        extData != null ? extData.egressBufferSeconds() : 0,
+        request.preferences().walk().reluctance()
+      );
+      if (finals.isEmpty()) {
+        LOG.info(
+          "[DRT] itinerary removed: a DRT leg cannot make its connection with the real times"
         );
-        if (finals.isEmpty()) {
-          LOG.info(
-            "[DRT] itinerary removed: a DRT leg cannot make its connection with the real times"
-          );
-          flagForDeletion(i);
-        } else {
-          i.setLegs(finals.get());
-        }
+        flagForDeletion(i);
+      } else {
+        i.setLegs(finals.get());
       }
     }
 
@@ -243,11 +237,6 @@ public class DecorateWithDRT implements ItineraryListFilter {
         leg.getTo().coordinate.longitude(),
         pickupTime
       );
-      flagForDeletion(i);
-      return leg;
-    }
-
-    if (!finalLegs() && isTemporallyInfeasible(leg, allLegs, drtEstimationResponse, isEgress)) {
       flagForDeletion(i);
       return leg;
     }
@@ -297,21 +286,12 @@ public class DecorateWithDRT implements ItineraryListFilter {
     return drtLeg;
   }
 
-  private boolean finalLegs() {
-    var extData = request.demandResponsiveExtData();
-    return extData != null && extData.finalLegs();
-  }
-
   /**
-   * The points a car leg's estimate is asked for. The final legs ask from the passenger's point
-   * and the transit stop (the access from the origin to the stop it boards, the egress from the
-   * stop it alights at to the destination), so the provider's walking seconds cover the whole
-   * walk; older callers get the car leg's own ends.
+   * The points a car leg's estimate is asked for: from the passenger's point and the transit stop
+   * (the access from the origin to the stop it boards, the egress from the stop it alights at to
+   * the destination), so the provider's walking seconds cover the whole walk.
    */
   private FetchParams fetchParams(Leg leg, List<Leg> legs, boolean isEgress, Instant pickupTime) {
-    if (!finalLegs()) {
-      return new FetchParams(leg.getFrom().coordinate, leg.getTo().coordinate, pickupTime);
-    }
     int index = legs.indexOf(leg);
     WgsCoordinate from;
     WgsCoordinate to;
@@ -418,63 +398,5 @@ public class DecorateWithDRT implements ItineraryListFilter {
       }
     }
     return false;
-  }
-
-  /**
-   * Tolerance for the temporal feasibility check. The Shotl API often rounds
-   * {@code user_expected_pickup_time} down to the nearest minute, so the returned pickup
-   * time can be up to 60 seconds before the {@code desired_pickup_time} we sent.
-   * Additionally, per-request cache rounding (5-minute intervals) means a cached response
-   * may have been computed for a slightly earlier desired time. A 2-minute tolerance
-   * accommodates both effects without being so large that truly infeasible itineraries
-   * slip through.
-   */
-  private static final Duration EGRESS_TEMPORAL_TOLERANCE = Duration.ofMinutes(2);
-
-  /**
-   * Checks whether the DRT estimate makes this itinerary temporally infeasible.
-   * <p>
-   * For access legs: the DRT must drop off the passenger before the first transit leg departs.
-   * For egress legs: the DRT must pick up the passenger after the last transit leg arrives,
-   * with a tolerance to account for Shotl's time rounding to whole minutes and per-request
-   * cache key rounding.
-   */
-  private boolean isTemporallyInfeasible(
-    Leg carLeg,
-    List<Leg> allLegs,
-    ShotlArrivalEstimateResponse drtResponse,
-    boolean isEgress
-  ) {
-    if (isEgress) {
-      // The passenger arrives at the car pickup point at carLeg.getStartTime(),
-      // which already includes the walk time from the last transit stop.
-      // The DRT must not expect to pick up too far before the passenger is physically there.
-      // We allow a tolerance because Shotl rounds pickup times to whole minutes and
-      // the per-request cache may return a response computed for a slightly earlier time.
-      var passengerAtPickup = carLeg.getStartTime().toInstant();
-      var drtPickup = Instant.ofEpochSecond(drtResponse.user_expected_pickup_time());
-      if (drtPickup.plus(EGRESS_TEMPORAL_TOLERANCE).isBefore(passengerAtPickup)) {
-        LOG.warn(
-          "Egress DRT temporally infeasible — flagging itinerary for deletion | " +
-          "DRT expectedPickup={} is more than {}s before passenger arrives at pickup point={} | " +
-          "egressLeg: ({},{}) → ({},{}) | " +
-          "DRT expectedDropoff={}",
-          formatInstant(drtPickup),
-          EGRESS_TEMPORAL_TOLERANCE.toSeconds(),
-          formatInstant(passengerAtPickup),
-          carLeg.getFrom().coordinate.latitude(),
-          carLeg.getFrom().coordinate.longitude(),
-          carLeg.getTo().coordinate.latitude(),
-          carLeg.getTo().coordinate.longitude(),
-          formatInstant(Instant.ofEpochSecond(drtResponse.user_expected_dropoff_time()))
-        );
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static String formatInstant(Instant instant) {
-    return DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(instant.atOffset(ZoneOffset.UTC));
   }
 }

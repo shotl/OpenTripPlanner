@@ -11,7 +11,6 @@ import org.opentripplanner.framework.geometry.WgsCoordinate;
 import org.opentripplanner.routing.algorithm.raptoradapter.transit.RoutingAccessEgress;
 import org.opentripplanner.routing.api.request.RouteRequest;
 import org.opentripplanner.routing.api.request.StreetMode;
-import org.opentripplanner.street.search.state.CarPickupState;
 import org.opentripplanner.transit.model.framework.Result;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -54,11 +53,9 @@ public class DemandResponsiveTransportationAccessShifter {
       return results;
     }
 
+    // Asked from the origin to the transit stop itself, so the provider's walking seconds cover
+    // the whole walk (the final legs).
     var fromCoordinate = new WgsCoordinate(request.from().getCoordinate());
-    // The final legs ask from the origin to the transit stop itself, so the provider's walking
-    // seconds cover the whole walk; older callers ask to the car drop-off vertex.
-    boolean finalLegs =
-      request.demandResponsiveExtData() != null && request.demandResponsiveExtData().finalLegs();
     Instant desiredPickupTime = request.dateTime();
 
     // Phase 1: Identify car accesses and collect unique (from, to, pickupTime) keys
@@ -73,7 +70,7 @@ public class DemandResponsiveTransportationAccessShifter {
         shifted.add(ae);
         continue;
       }
-      var stopCoord = finalLegs ? stopCoordinate(ae) : stopCoordinateFromAccessEgress(ae, true);
+      var stopCoord = stopCoordinate(ae);
       var key = new ShiftKey(fromCoordinate, stopCoord, desiredPickupTime);
       carAccesses.add(new AccessEntry(ae, key));
       uniqueKeys.putIfAbsent(key, key);
@@ -169,35 +166,6 @@ public class DemandResponsiveTransportationAccessShifter {
   /** The transit stop an access reaches: the vertex of its last state. */
   private static WgsCoordinate stopCoordinate(RoutingAccessEgress ae) {
     var vertex = ae.getLastState().getVertex();
-    return new WgsCoordinate(vertex.getLat(), vertex.getLon());
-  }
-
-  private static WgsCoordinate stopCoordinateFromAccessEgress(
-    RoutingAccessEgress ae,
-    boolean isAccess
-  ) {
-    var state = ae.getLastState();
-    if (isAccess) {
-      // For access: walk backward from TransitStopVertex through the WALK_FROM_DROP_OFF
-      // states to find the car drop-off vertex (last IN_CAR state). This matches
-      // the coordinate the leg decorator uses as the car leg's "to" place, which is
-      // determined by the CarPickupState split in GraphPathToItineraryMapper.sliceStates.
-      while (state.getBackState() != null && state.getCarPickupState() != CarPickupState.IN_CAR) {
-        state = state.getBackState();
-      }
-    } else {
-      // For egress (reversed chain with proper CarPickupState after State.reverse() fix):
-      // DestinationVertex(WALK_FROM_DROP_OFF) -> ... -> IN_CAR -> ... -> WALK_TO_PICKUP -> ... -> TransitStopVertex
-      // Walk backward from DestinationVertex through WALK_FROM_DROP_OFF and IN_CAR states
-      // to find the car pickup boundary (first WALK_TO_PICKUP). This matches the coordinate
-      // the leg decorator uses as the car leg's "from" place.
-      while (
-        state.getBackState() != null && state.getCarPickupState() != CarPickupState.WALK_TO_PICKUP
-      ) {
-        state = state.getBackState();
-      }
-    }
-    var vertex = state.getVertex();
     return new WgsCoordinate(vertex.getLat(), vertex.getLon());
   }
 
