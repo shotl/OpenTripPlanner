@@ -542,7 +542,7 @@ When the direct mode is DRT (`modes.direct: [DRT]`), the router also produces do
 1. **Direct street router** runs A* with CAR mode from origin to destination
 2. **Before the filter chain**, `shiftDirectDrtItineraries()` processes each direct itinerary:
    - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`, in both modes **from the itinerary's origin to its destination**, as the access re-timing asks (§6, F2). The provider's walks are then the whole walks the final legs show:
-     - **leave-at**: by pickup at the requested time (the passenger waits at the pickup point until the vehicle comes);
+     - **leave-at**: by pickup at the requested time. The wait from the requested time until the vehicle comes (after the provider's walk to the pickup) is charged in the cost. The final legs show no wait: the walk starts at pickup − walk;
      - **arrive-by**: by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing: the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
    - An answer without a pickup or drop-off time is no answer: that direct itinerary is discarded (no times are invented) and the rest of the search goes on
    - Creates a DRTLeg with real times and computed generalized cost

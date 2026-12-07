@@ -127,6 +127,10 @@ class RoutingWorkerDirectDrtTest {
   }
 
   static ShotlArrivalEstimateResponse withoutTimes() {
+    return withTimes(null, null);
+  }
+
+  static ShotlArrivalEstimateResponse withTimes(Long pickupEpoch, Long dropoffEpoch) {
     var e = estimate(0, 0, 0, 0);
     return new ShotlArrivalEstimateResponse(
       e.id(),
@@ -140,8 +144,8 @@ class RoutingWorkerDirectDrtTest {
       null,
       null,
       null,
-      null,
-      null,
+      pickupEpoch,
+      dropoffEpoch,
       null,
       e.passengers(),
       e.vehicle_id(),
@@ -294,6 +298,38 @@ class RoutingWorkerDirectDrtTest {
 
     assertNull(shift(request(time("18:00"), false), leaveAt1800(), none));
     assertNull(shift(request(time("18:00"), false), leaveAt1800(), noTimes));
+  }
+
+  @Test
+  void anAnswerMissingOnlyOneTimeIsNoAnswerInEitherMode() {
+    long t = epoch(time("18:30"));
+    var noDropoff = new FakeService(x -> withTimes(t, null));
+    var noPickup = new FakeService(x -> withTimes(null, t));
+
+    assertNull(shift(request(time("18:00"), false), leaveAt1800(), noDropoff));
+    assertNull(shift(request(time("18:00"), false), leaveAt1800(), noPickup));
+    assertNull(shift(request(time("19:00"), true), directArrivingAt1900(), noDropoff));
+    assertNull(shift(request(time("19:00"), true), directArrivingAt1900(), noPickup));
+  }
+
+  @Test
+  void leaveAtWithAWalkBeforeTheCarCountsTheWaitFromTheOriginAndBothWalksOnce() {
+    var service = new FakeService(pickup ->
+      estimate(pickup.getEpochSecond() + 300, pickup.getEpochSecond() + 1200, 90, 60)
+    );
+    var itinerary = newItinerary(A, time("18:00"))
+      .walk(60, C)
+      .drive(time("18:01"), time("18:20"), D)
+      .walk(120, B)
+      .build();
+
+    var shifted = shift(request(time("18:00"), false), itinerary, service);
+
+    assertEquals(List.of(List.of(A.coordinate, B.coordinate)), service.endpoints);
+    // The provider's 90 s walk starts at the origin: at the pickup 18:01:30, the vehicle at 18:05.
+    assertEquals(210, drtLeg(shifted).getWaitingSeconds());
+    // walks (90 + 60) s x 2.0 + wait 210 s + ride 900 s; OTP's two walks and the car leg go.
+    assertEquals(1410, shifted.getGeneralizedCost());
   }
 
   /** The direct street search's answer for a leave-at at 18:00: drive, walk 120 s to B. */
