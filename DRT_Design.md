@@ -157,7 +157,7 @@ query {
 | `userId` | String | Not enforced | - | User identifier for Shotl |
 | `paxAppId` | String | Not enforced | - | Passenger app ID (sent as HTTP header) |
 | `rideType` | String | Not enforced | - | Ride type (e.g., "ON_DEMAND") |
-| `passengers` | Object | No | 1 regular, 0 wheelchair | Passenger counts |
+| `passengers` | Object | **Yes** (`regular: Int!`, `wheelchair: Int!`) | none | Passenger counts. A `drt` input without it, or without either count, is a GraphQL validation error (both APIs); no count is defaulted |
 | `passengerFareType` | List | No | null | Fare type breakdown for pricing |
 | `egressReluctance` | Float | No | 1.0 | Multiplier to inflate CAR egress cost before Raptor |
 | `requestId` | String | No | null | Caller's request id (1..128 of `[A-Za-z0-9._:-]`, else ignored), sent as `X-Request-Id` on every rides and areas call |

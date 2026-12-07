@@ -2,6 +2,7 @@ package org.opentripplanner.apis.transmodel.model.plan;
 
 import graphql.Scalars;
 import graphql.schema.GraphQLInputObjectType;
+import graphql.schema.GraphQLNonNull;
 import org.opentripplanner.apis.transmodel.model.framework.TransmodelScalars;
 
 public class DRTInputType {
@@ -11,13 +12,16 @@ public class DRTInputType {
       .name("DRTPassengersInput")
       .description("Passenger information for a DRT ride.")
       .field(f ->
-        f.name("regular").description("Number of regular passengers.").type(Scalars.GraphQLInt)
+        f
+          .name("regular")
+          .description("Number of regular passengers.")
+          .type(new GraphQLNonNull(Scalars.GraphQLInt))
       )
       .field(f ->
         f
           .name("wheelchair")
           .description("Number of wheelchair passengers.")
-          .type(Scalars.GraphQLInt)
+          .type(new GraphQLNonNull(Scalars.GraphQLInt))
       )
       .build();
 
@@ -75,8 +79,11 @@ public class DRTInputType {
     .field(f ->
       f
         .name("passengers")
-        .description("Passenger information for the DRT ride.")
-        .type(PASSENGERS_INPUT_TYPE)
+        .description(
+          "Passenger information for the DRT ride. Required: a request without it is a " +
+          "validation error."
+        )
+        .type(new GraphQLNonNull(PASSENGERS_INPUT_TYPE))
     )
     .field(f ->
       f

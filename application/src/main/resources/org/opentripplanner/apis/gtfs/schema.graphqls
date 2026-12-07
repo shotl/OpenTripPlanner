@@ -4219,8 +4219,8 @@ input DRTInput {
   finalLegs: Boolean @deprecated(reason : "Always on; ignored")
   "Optional passenger fare types for pricing calculation."
   passengerFareType: [DRTPassengerFareTypeInput!]
-  "Passenger information for the DRT ride."
-  passengers: DRTPassengersInput
+  "Passenger information for the DRT ride. Required: a request without it is a validation error."
+  passengers: DRTPassengersInput!
   "passenger app id"
   paxAppId: String
   """
@@ -4246,9 +4246,9 @@ input DRTPassengerFareTypeInput {
 "Input for DRT (Demand Responsive Transport) passenger information."
 input DRTPassengersInput {
   "Number of regular passengers."
-  regular: Int
+  regular: Int!
   "Number of wheelchair passengers."
-  wheelchair: Int
+  wheelchair: Int!
 }
 
 """

@@ -2110,8 +2110,8 @@ input DRTInput {
   areaId: String
   "Reluctance multiplier applied to CAR-based egress generalized cost before RAPTOR routing. A value of 1.0 (default) means no cost inflation. Values greater than 1.0 make DRT egress paths appear more expensive, compensating for the fact that real DRT travel times are typically longer than plain CAR routing estimates."
   egressReluctance: Float = 1.0
-  "Passenger information for the DRT ride."
-  passengers: DRTPassengersInput
+  "Passenger information for the DRT ride. Required: a request without it is a validation error."
+  passengers: DRTPassengersInput!
   "Passenger app ID."
   paxAppId: String
   "Type of ride requested."
@@ -2123,9 +2123,9 @@ input DRTInput {
 "Passenger information for a DRT ride."
 input DRTPassengersInput {
   "Number of regular passengers."
-  regular: Int
+  regular: Int!
   "Number of wheelchair passengers."
-  wheelchair: Int
+  wheelchair: Int!
 }
 
 "Filter trips by disallowing lines involving certain elements. If both lines and authorities are specified, only one must be valid for each line to be banned. If a line is both banned and whitelisted, it will be counted as banned."
