@@ -4144,14 +4144,39 @@ input CyclingOptimizationInput @oneOf {
   type: CyclingOptimizationType
 }
 
+"""
+How far OTP looks for transit stops from the origin and to the destination when the access and
+egress mode is DRT, for this request. Every field is optional: one left out keeps the server's
+configuration (`routingDefaults.accessEgress` in router-config) or OTP's default.
+"""
+input DRTAccessEgressInput {
+  """
+  The longest Shotl drive to or from a stop: `accessEgress.maxDuration` for the
+  `DEMAND_RESPONSIVE_TRANSPORTATION` street mode.
+  """
+  maxDrtDuration: Duration
+  """
+  The most stops a DRT access or egress reaches: `accessEgress.maxStopCount` for the
+  `DEMAND_RESPONSIVE_TRANSPORTATION` street mode.
+  """
+  maxDrtStopCount: Int
+  """
+  The longest walk to or from a stop: `accessEgress.maxDuration` for the `WALK` street mode, which
+  also bounds the walk-only access and egress of a DRT search.
+  """
+  maxWalkDuration: Duration
+}
+
 "Input for DRT (Demand Responsive Transport) ride request."
 input DRTInput {
   """
-  Minimum buffer time (in seconds) added after DRT dropoff at a transit stop before the
-  passenger boards transit (access legs). Protects against missing the transit connection
-  if the DRT vehicle is slightly late. Default 0 (no buffer).
+  The margin (in seconds) between the DRT drop-off plus the walk to the platform and the
+  departure of the first transit vehicle (access legs). It is the only margin: a connection
+  holds when drop-off + walk + margin <= departure. Default 0 (no margin).
   """
   accessBufferSeconds: Int = 0
+  "How far OTP looks for stops by DRT and on foot for this request. Absent keeps the server's configuration."
+  accessEgress: DRTAccessEgressInput
   "Area ID for the DRT service."
   areaId: String
   """
@@ -4435,6 +4460,23 @@ input PlanCoordinateInput {
   longitude: CoordinateValue!
 }
 
+"""
+A cost limit, `constant + factor * x`, where `x` is the generalized cost the itinerary is compared
+with. The constant is given as a duration and converted to a cost like OTP's configuration does.
+"""
+input PlanCostLimitInput {
+  "The constant part of the limit."
+  constant: Duration!
+  "The factor applied to the cost it is compared with."
+  factor: Float!
+  """
+  Only for `transitCostLimit`: how much the limit is relaxed for itineraries that depart or arrive
+  at another time than the best one (OTP's `intervalRelaxFactor`). Absent keeps the server's
+  configuration or OTP's default.
+  """
+  intervalRelaxFactor: Float
+}
+
 "Plan date time options. Only one of the values should be defined."
 input PlanDateTimeInput @oneOf {
   """
@@ -4481,6 +4523,25 @@ input PlanItineraryFilterInput {
   groupedOtherThanSameLegsMaxCostMultiplier: Float = 2.0
   "Itinerary filter debug profile used to control the behaviour of itinerary filters."
   itineraryFilterDebugProfile: ItineraryFilterDebugProfile = OFF
+  """
+  Remove an itinerary when any of its transit legs is shorter than this. `0` (zero) turns the
+  filter off. Absent keeps the server's configuration (`itineraryFilters.minTransitDuration` in
+  router-config).
+  """
+  minTransitDuration: Duration
+  """
+  Remove a transit itinerary whose generalized cost is higher than `constant + factor * cost` of
+  the best transit itinerary (OTP's `transitGeneralizedCostLimit`). Absent keeps the server's
+  configuration or OTP's default.
+  """
+  transitCostLimit: PlanCostLimitInput
+  """
+  Remove a transit itinerary whose generalized cost is higher than `constant + factor * cost` of
+  the best street-only itinerary, such as walking all the way or the direct DRT ride (OTP's
+  `removeTransitWithHigherCostThanBestOnStreetOnly`). Absent keeps the server's configuration;
+  OTP's default is off. `intervalRelaxFactor` is not used here.
+  """
+  transitVsDirectCostLimit: PlanCostLimitInput
 }
 
 """

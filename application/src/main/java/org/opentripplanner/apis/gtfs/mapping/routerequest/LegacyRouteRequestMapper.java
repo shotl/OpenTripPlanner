@@ -17,6 +17,7 @@ import org.opentripplanner.api.parameter.QualifiedMode;
 import org.opentripplanner.api.parameter.QualifiedModeSet;
 import org.opentripplanner.apis.gtfs.GraphQLRequestContext;
 import org.opentripplanner.apis.gtfs.generated.GraphQLTypes;
+import org.opentripplanner.apis.support.mapping.DrtAccessEgressMapper;
 import org.opentripplanner.framework.graphql.GraphQLUtils;
 import org.opentripplanner.framework.time.ZoneIdFallback;
 import org.opentripplanner.model.GenericLocation;
@@ -333,6 +334,7 @@ public class LegacyRouteRequestMapper {
   private static void setDrtInput(RouteRequest request, Object drtInput) {
     if (drtInput != null) {
       Map<String, Object> drtMap = (Map<String, Object>) drtInput;
+      DrtAccessEgressMapper.map(request, (Map<String, Object>) drtMap.get("accessEgress"));
 
       Map<String, Object> passengersMap = (Map<String, Object>) drtMap.get("passengers");
 

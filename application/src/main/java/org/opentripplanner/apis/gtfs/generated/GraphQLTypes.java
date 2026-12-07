@@ -717,8 +717,48 @@ public class GraphQLTypes {
     }
   }
 
+  public static class GraphQLDrtAccessEgressInput {
+
+    private java.time.Duration maxDrtDuration;
+    private Integer maxDrtStopCount;
+    private java.time.Duration maxWalkDuration;
+
+    public GraphQLDrtAccessEgressInput(Map<String, Object> args) {
+      if (args != null) {
+        this.maxDrtDuration = (java.time.Duration) args.get("maxDrtDuration");
+        this.maxDrtStopCount = (Integer) args.get("maxDrtStopCount");
+        this.maxWalkDuration = (java.time.Duration) args.get("maxWalkDuration");
+      }
+    }
+
+    public java.time.Duration getGraphQLMaxDrtDuration() {
+      return this.maxDrtDuration;
+    }
+
+    public Integer getGraphQLMaxDrtStopCount() {
+      return this.maxDrtStopCount;
+    }
+
+    public java.time.Duration getGraphQLMaxWalkDuration() {
+      return this.maxWalkDuration;
+    }
+
+    public void setGraphQLMaxDrtDuration(java.time.Duration maxDrtDuration) {
+      this.maxDrtDuration = maxDrtDuration;
+    }
+
+    public void setGraphQLMaxDrtStopCount(Integer maxDrtStopCount) {
+      this.maxDrtStopCount = maxDrtStopCount;
+    }
+
+    public void setGraphQLMaxWalkDuration(java.time.Duration maxWalkDuration) {
+      this.maxWalkDuration = maxWalkDuration;
+    }
+  }
+
   public static class GraphQLDrtInput {
 
+    private GraphQLDrtAccessEgressInput accessEgress;
     private String areaId;
     private Double egressReluctance;
     private Integer accessBufferSeconds;
@@ -733,6 +773,9 @@ public class GraphQLTypes {
     @SuppressWarnings("unchecked")
     public GraphQLDrtInput(Map<String, Object> args) {
       if (args != null) {
+        this.accessEgress = new GraphQLDrtAccessEgressInput(
+          (Map<String, Object>) args.get("accessEgress")
+        );
         this.areaId = (String) args.get("areaId");
         if (args.get("egressReluctance") != null) {
           this.egressReluctance = ((Number) args.get("egressReluctance")).doubleValue();
@@ -758,6 +801,10 @@ public class GraphQLTypes {
         this.rideType = (String) args.get("rideType");
         this.userId = (String) args.get("userId");
       }
+    }
+
+    public GraphQLDrtAccessEgressInput getGraphQLAccessEgress() {
+      return this.accessEgress;
     }
 
     public String getGraphQLAreaId() {
@@ -798,6 +845,10 @@ public class GraphQLTypes {
 
     public String getGraphQLUserId() {
       return this.userId;
+    }
+
+    public void setGraphQLAccessEgress(GraphQLDrtAccessEgressInput accessEgress) {
+      this.accessEgress = accessEgress;
     }
 
     public void setGraphQLAreaId(String areaId) {
@@ -1888,6 +1939,45 @@ public class GraphQLTypes {
     }
   }
 
+  public static class GraphQLPlanCostLimitInput {
+
+    private java.time.Duration constant;
+    private Double factor;
+    private Double intervalRelaxFactor;
+
+    public GraphQLPlanCostLimitInput(Map<String, Object> args) {
+      if (args != null) {
+        this.constant = (java.time.Duration) args.get("constant");
+        this.factor = (Double) args.get("factor");
+        this.intervalRelaxFactor = (Double) args.get("intervalRelaxFactor");
+      }
+    }
+
+    public java.time.Duration getGraphQLConstant() {
+      return this.constant;
+    }
+
+    public Double getGraphQLFactor() {
+      return this.factor;
+    }
+
+    public Double getGraphQLIntervalRelaxFactor() {
+      return this.intervalRelaxFactor;
+    }
+
+    public void setGraphQLConstant(java.time.Duration constant) {
+      this.constant = constant;
+    }
+
+    public void setGraphQLFactor(Double factor) {
+      this.factor = factor;
+    }
+
+    public void setGraphQLIntervalRelaxFactor(Double intervalRelaxFactor) {
+      this.intervalRelaxFactor = intervalRelaxFactor;
+    }
+  }
+
   public static class GraphQLPlanDateTimeInput {
 
     private java.time.OffsetDateTime earliestDeparture;
@@ -1950,6 +2040,9 @@ public class GraphQLTypes {
     private Double groupSimilarityKeepThree;
     private Double groupedOtherThanSameLegsMaxCostMultiplier;
     private GraphQLItineraryFilterDebugProfile itineraryFilterDebugProfile;
+    private java.time.Duration minTransitDuration;
+    private GraphQLPlanCostLimitInput transitCostLimit;
+    private GraphQLPlanCostLimitInput transitVsDirectCostLimit;
 
     public GraphQLPlanItineraryFilterInput(Map<String, Object> args) {
       if (args != null) {
@@ -1967,6 +2060,13 @@ public class GraphQLTypes {
             (String) args.get("itineraryFilterDebugProfile")
           );
         }
+        this.minTransitDuration = (java.time.Duration) args.get("minTransitDuration");
+        this.transitCostLimit = new GraphQLPlanCostLimitInput(
+          (Map<String, Object>) args.get("transitCostLimit")
+        );
+        this.transitVsDirectCostLimit = new GraphQLPlanCostLimitInput(
+          (Map<String, Object>) args.get("transitVsDirectCostLimit")
+        );
       }
     }
 
@@ -1984,6 +2084,18 @@ public class GraphQLTypes {
 
     public GraphQLItineraryFilterDebugProfile getGraphQLItineraryFilterDebugProfile() {
       return this.itineraryFilterDebugProfile;
+    }
+
+    public java.time.Duration getGraphQLMinTransitDuration() {
+      return this.minTransitDuration;
+    }
+
+    public GraphQLPlanCostLimitInput getGraphQLTransitCostLimit() {
+      return this.transitCostLimit;
+    }
+
+    public GraphQLPlanCostLimitInput getGraphQLTransitVsDirectCostLimit() {
+      return this.transitVsDirectCostLimit;
     }
 
     public void setGraphQLGroupSimilarityKeepOne(Double groupSimilarityKeepOne) {
@@ -2004,6 +2116,20 @@ public class GraphQLTypes {
       GraphQLItineraryFilterDebugProfile itineraryFilterDebugProfile
     ) {
       this.itineraryFilterDebugProfile = itineraryFilterDebugProfile;
+    }
+
+    public void setGraphQLMinTransitDuration(java.time.Duration minTransitDuration) {
+      this.minTransitDuration = minTransitDuration;
+    }
+
+    public void setGraphQLTransitCostLimit(GraphQLPlanCostLimitInput transitCostLimit) {
+      this.transitCostLimit = transitCostLimit;
+    }
+
+    public void setGraphQLTransitVsDirectCostLimit(
+      GraphQLPlanCostLimitInput transitVsDirectCostLimit
+    ) {
+      this.transitVsDirectCostLimit = transitVsDirectCostLimit;
     }
   }
 

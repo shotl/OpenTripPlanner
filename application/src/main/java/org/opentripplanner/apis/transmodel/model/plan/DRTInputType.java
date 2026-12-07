@@ -2,6 +2,7 @@ package org.opentripplanner.apis.transmodel.model.plan;
 
 import graphql.Scalars;
 import graphql.schema.GraphQLInputObjectType;
+import org.opentripplanner.apis.transmodel.model.framework.TransmodelScalars;
 
 public class DRTInputType {
 
@@ -16,6 +17,34 @@ public class DRTInputType {
         f
           .name("wheelchair")
           .description("Number of wheelchair passengers.")
+          .type(Scalars.GraphQLInt)
+      )
+      .build();
+
+  public static final GraphQLInputObjectType ACCESS_EGRESS_INPUT_TYPE =
+    GraphQLInputObjectType.newInputObject()
+      .name("DRTAccessEgressInput")
+      .description(
+        "How far OTP looks for transit stops from the origin and to the destination when the " +
+        "access and egress mode is DRT, for this request. A field left out keeps the server's " +
+        "configuration or OTP's default."
+      )
+      .field(f ->
+        f
+          .name("maxWalkDuration")
+          .description("The longest walk to or from a stop (the WALK access/egress limit).")
+          .type(TransmodelScalars.DURATION_SCALAR)
+      )
+      .field(f ->
+        f
+          .name("maxDrtDuration")
+          .description("The longest DRT drive to or from a stop (the DRT access/egress limit).")
+          .type(TransmodelScalars.DURATION_SCALAR)
+      )
+      .field(f ->
+        f
+          .name("maxDrtStopCount")
+          .description("The most stops a DRT access or egress reaches.")
           .type(Scalars.GraphQLInt)
       )
       .build();
@@ -50,6 +79,15 @@ public class DRTInputType {
         )
         .type(Scalars.GraphQLFloat)
         .defaultValueLiteral(graphql.language.FloatValue.of(1.0))
+    )
+    .field(f ->
+      f
+        .name("accessEgress")
+        .description(
+          "How far OTP looks for stops by DRT and on foot for this request. Absent keeps the " +
+          "server's configuration."
+        )
+        .type(ACCESS_EGRESS_INPUT_TYPE)
     )
     .build();
 }

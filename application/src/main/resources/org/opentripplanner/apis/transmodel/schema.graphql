@@ -2092,8 +2092,20 @@ scalar Long
 "Time using the format: `HH:MM:SS`. Example: `18:25:43`"
 scalar Time
 
+"How far OTP looks for transit stops from the origin and to the destination when the access and egress mode is DRT, for this request. A field left out keeps the server's configuration or OTP's default."
+input DRTAccessEgressInput {
+  "The longest DRT drive to or from a stop (the DRT access/egress limit)."
+  maxDrtDuration: Duration
+  "The most stops a DRT access or egress reaches."
+  maxDrtStopCount: Int
+  "The longest walk to or from a stop (the WALK access/egress limit)."
+  maxWalkDuration: Duration
+}
+
 "Input for DRT (Demand Responsive Transport) ride request."
 input DRTInput {
+  "How far OTP looks for stops by DRT and on foot for this request. Absent keeps the server's configuration."
+  accessEgress: DRTAccessEgressInput
   "Area ID for the DRT service."
   areaId: String
   "Reluctance multiplier applied to CAR-based egress generalized cost before RAPTOR routing. A value of 1.0 (default) means no cost inflation. Values greater than 1.0 make DRT egress paths appear more expensive, compensating for the fact that real DRT travel times are typically longer than plain CAR routing estimates."

@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.opentripplanner.apis.support.mapping.DrtAccessEgressMapper;
 import org.opentripplanner.apis.transmodel.TransmodelRequestContext;
 import org.opentripplanner.apis.transmodel.model.plan.TripQuery;
 import org.opentripplanner.apis.transmodel.support.DataFetcherDecorator;
@@ -116,6 +117,7 @@ public class TripRequestMapper {
     if (drtInput == null) {
       return;
     }
+    DrtAccessEgressMapper.map(request, (Map<String, Object>) drtInput.get("accessEgress"));
 
     String paxAppId = (String) drtInput.get("paxAppId");
     String userId = (String) drtInput.get("userId");
