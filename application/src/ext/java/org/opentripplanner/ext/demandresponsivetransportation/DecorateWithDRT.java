@@ -30,7 +30,8 @@ import org.slf4j.LoggerFactory;
  *   to the platform, so each itinerary gets a DRT ride timed to its own first train. In leave-at
  *   the passenger never leaves before the requested time: when the re-timed ride would need
  *   that, or the provider answers no ride by that dropoff, the itinerary keeps the estimate the
- *   access shifting took at the requested time (if that one connects). A dropoff later than
+ *   access shifting took before RAPTOR (if that one connects; in arrive-by it was asked by dropoff
+ *   at the requested time, so it still arrives by then). A dropoff later than
  *   asked does not serve the itinerary.</li>
  *   <li><b>Egress</b> (a car leg after a transit leg): asked by its pickup, the transit arrival
  *   plus the walk and the egress margin.</li>
@@ -351,8 +352,9 @@ public class DecorateWithDRT implements ItineraryListFilter {
 
   /**
    * The access leg of an itinerary with the ride timed to its first train (F2, F4): the estimate
-   * asked by the latest dropoff, when it serves the itinerary; else, in leave-at, the estimate
-   * the access shifting took at the requested time; else no access, and the itinerary goes.
+   * asked by the latest dropoff, when it serves the itinerary; else the estimate the access
+   * shifting took before RAPTOR (leave-at: by pickup at the requested time; arrive-by: by dropoff
+   * at the requested time), if it connects; else no access, and the itinerary goes.
    */
   private Leg decorateAccessLeg(
     Itinerary i,
@@ -394,7 +396,7 @@ public class DecorateWithDRT implements ItineraryListFilter {
       key.to().latitude(),
       key.to().longitude(),
       key.dropoffTime(),
-      chosen == retimed ? "re-timed" : "kept the estimate at the requested time (" + rejected + ")",
+      chosen == retimed ? "re-timed" : "kept the estimate taken before RAPTOR (" + rejected + ")",
       Instant.ofEpochSecond(chosen.user_expected_pickup_time()),
       Instant.ofEpochSecond(chosen.user_expected_dropoff_time()),
       seconds(chosen.pickup_walking_seconds()),
@@ -537,7 +539,7 @@ public class DecorateWithDRT implements ItineraryListFilter {
   /**
    * The walk from the dropoff to the platform, which the dropoff must leave time for. It is not
    * known before the estimate: taken from the estimate of the same station before RAPTOR when
-   * there is one (leave-at), else from the walk RAPTOR's own access path drew after the car.
+   * there is one, else from the walk RAPTOR's own access path drew after the car.
    */
   private static long walkToPlatformSeconds(Leg carLeg, List<Leg> legs, int index) {
     if (carLeg instanceof DRTLeg drt && drt.rideEstimate().dropoff_walking_seconds() != null) {

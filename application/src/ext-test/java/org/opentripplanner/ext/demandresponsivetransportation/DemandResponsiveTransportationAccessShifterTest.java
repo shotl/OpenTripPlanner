@@ -16,6 +16,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.opentripplanner._support.time.ZoneIds;
+import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.model.GenericLocation;
 import org.opentripplanner.routing.algorithm.raptoradapter.transit.DefaultAccessEgress;
 import org.opentripplanner.routing.api.request.DemandResponsiveExtData;
@@ -318,6 +319,57 @@ class DemandResponsiveTransportationAccessShifterTest {
     assertEquals(55 + 425 + 90 + margin, adapter.doorToPlatformSeconds());
     assertEquals(Duration.ZERO, adapter.pickupDelay());
     assertNotNull(adapter.getShotlResponse(), "the decoration reuses the estimate");
+  }
+
+  /**
+   * Arrive-by edges: a drop-off exactly at the requested arrival is kept, and an answer without a
+   * pickup time drops its station instead of failing the search.
+   */
+  @Test
+  void arriveByKeepsADropoffAtTheRequestedTimeAndDropsAnAnswerWithoutPickup() {
+    var arriveBy = OffsetDateTime.parse("2026-12-09T08:09:00+01:00").toInstant();
+    var service = new DecorateWithDRTTest.FakeService(item -> {
+      if (item.to().latitude() == 3) {
+        return DecorateWithDRTTest.estimate(
+          epoch("2026-12-09T07:55:00+01:00"),
+          arriveBy.getEpochSecond(),
+          0,
+          0
+        );
+      }
+      return new ShotlArrivalEstimateResponse(
+        "ride-no-pickup",
+        "user-1",
+        "SHARED",
+        "DRAFT",
+        "123456",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null, // no pickup time
+        epoch("2026-12-09T08:00:00+01:00"),
+        null,
+        new ShotlArrivalEstimateResponse.ShotlPassengers(1, 0),
+        "vehicle-1",
+        null,
+        0L,
+        0L
+      );
+    });
+
+    var shifted = DemandResponsiveTransportationAccessShifter.shiftAccesses(
+      true,
+      List.of(carAccessToStop(0, 2), carAccessToStop(1, 3)),
+      List.of(service),
+      drtRequest(arriveBy, true, 0),
+      NOW
+    );
+
+    assertEquals(1, shifted.size(), "the on-time station stays, the answer without pickup goes");
+    assertEquals(0, ((DemandResponsiveTransportationAccessAdapter) shifted.get(0)).stop());
   }
 
   /** Leave-at is unchanged: asked by pickup at the requested time, no drop-off bound. */

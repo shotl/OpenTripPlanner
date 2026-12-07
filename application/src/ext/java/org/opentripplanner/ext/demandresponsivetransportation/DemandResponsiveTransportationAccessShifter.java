@@ -206,9 +206,12 @@ public class DemandResponsiveTransportationAccessShifter {
       return Result.failure(Error.NO_ARRIVAL_FOR_LOCATION);
     }
 
-    if (drtEstimationResponse.user_expected_dropoff_time() == null) {
+    if (
+      drtEstimationResponse.user_expected_dropoff_time() == null ||
+      drtEstimationResponse.user_expected_pickup_time() == null
+    ) {
       LOG.warn(
-        "DRT response missing dropoff time from ({},{}) to ({},{})",
+        "DRT response missing pickup or dropoff time from ({},{}) to ({},{})",
         fromCoordinate.latitude(),
         fromCoordinate.longitude(),
         toCoordinate.latitude(),
