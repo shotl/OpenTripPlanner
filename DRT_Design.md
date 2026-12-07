@@ -389,7 +389,10 @@ counted twice: as a departure shift and again as the wait inside the duration (F
 the request's transfer slack from its duration, so RAPTOR adds back exactly what was taken: a
 connection holds when drop-off + walk + `accessBufferSeconds` <= departure, and nothing else.
 The DRT access still counts as a ride for `maxTransfers` and the transfer count, as upstream
-flex does. `DemandResponsiveTransportationAccessAdapterTest` pins this against RAPTOR's
+flex does. RAPTOR costs the time from the access arrival to the boarding as wait
+(`transfer.waitReluctance`); the seconds taken off the duration fall in that time, so the adapter
+takes them off its cost too (`raptorCost`): the path's cost is the real one, with no slack counted
+twice. `DemandResponsiveTransportationAccessAdapterTest` pins this against RAPTOR's
 `SlackProviderAdapter`.
 
 ### What the Access Adapter Stores
@@ -405,7 +408,8 @@ flex does. `DemandResponsiveTransportationAccessAdapterTest` pins this against R
 - `transferSlackSeconds`: the request's transfer slack, subtracted from the RAPTOR duration
 - `doorToPlatformSeconds()`: walk + wait + ride + walk + margin, before the slack compensation
 - `shotlResponse`: the full Shotl API response (reused later in decoration)
-- Recomputed generalized cost from the real parts (not reduced by the slack compensation)
+- `transferWaitReluctance`: the request's transfer wait reluctance
+- Generalized cost from the real parts, minus the compensated seconds at the transfer wait reluctance (RAPTOR adds them back as wait)
 
 ### Arrive-By Mode
 
@@ -463,18 +467,20 @@ After Raptor produces itineraries, the `DecorateWithDRT` filter runs as the **fi
 
 The filter works in three steps:
 
+Itineraries with no DRT leg and no car leg (walk, transit with walk access) are returned as RAPTOR built them.
+
 1. **Collect** one request per distinct key over the DRT legs of all itineraries not flagged for deletion:
    - **Access** (the leg before the first transit leg, a car `StreetLeg` or a `DRTLeg` from the pre-RAPTOR estimate): asked by its **latest drop-off** = first transit departure − `accessBufferSeconds` − the walk from the drop-off to the platform, key `(origin, first transit stop, latest drop-off)`. Each itinerary's access is timed to **its own first train** (F2, F4), in leave-at and arrive-by.
    - **Egress** (a car leg after the last transit leg): asked at `leg.getStartTime()` plus `egressBufferSeconds`, from the last transit stop to the destination.
    - **Other** car legs: asked at `request.dateTime()`.
 2. **Fetch** every distinct estimate in **one batch** (`desired_dropoff_time` for access items, `desired_pickup_time` for the others, §8).
 3. **Apply** the estimates to each itinerary, without further I/O:
-   - **Access:** the re-timed estimate serves when its drop-off is not later than asked and, in leave-at, the passenger does not leave (pickup − walk to pickup) before the requested time. Otherwise, in leave-at, the before-RAPTOR estimate (pickup at the requested time) is kept if it still connects; else the itinerary is removed (`no-drt-available`).
+   - **Access:** the re-timed estimate serves when its drop-off is not later than asked, its own walk to the platform plus the margin still makes the train (the walk in the ask was a guess), and, in leave-at, the passenger does not leave (pickup − walk to pickup) before the requested time. Otherwise, in leave-at, the before-RAPTOR estimate (pickup at the requested time) is kept if it still connects; else the itinerary is removed (`no-drt-available`).
    - **Egress / other:** no estimate removes the itinerary.
    - Fix temporal overlaps (§11), add the cost delta (new DRT cost − old leg cost; for a before-RAPTOR access, its old cost and wait before the pickup), then build the **final legs** (below).
    - **Arrive-by:** an itinerary that ends after the requested time is removed with the tag `drt-arrives-late` (F3), before ranking and cropping.
 
-**The walk to the platform** is not known before the estimate. It is the before-RAPTOR estimate's `dropoff_walking_seconds` for the same station (leave-at), else the street walk between the car leg and the first transit leg. A short guess makes the real answer miss the train, and the final-legs check then removes the itinerary rather than offering a missed train.
+**The walk to the platform** is not known before the estimate. It is the before-RAPTOR estimate's `dropoff_walking_seconds` for the same station (leave-at), else the street walk between the car leg and the first transit leg. When the answer's own walk is longer than the guess and misses the train, leave-at keeps the before-RAPTOR estimate if it connects; otherwise (and always in arrive-by) the itinerary is removed rather than offering a missed train.
 
 ```
 Example - arrive by 09:00, train at 08:41, margin 60 s, walk to the platform 120 s:

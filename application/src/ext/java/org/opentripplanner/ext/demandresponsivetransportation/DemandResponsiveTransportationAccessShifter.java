@@ -152,6 +152,7 @@ public class DemandResponsiveTransportationAccessShifter {
             shift.waitingSeconds(),
             accessBufferSeconds,
             transferSlackSeconds,
+            preferences.transfer().waitReluctance(),
             preferences.walk().reluctance(),
             preferences.car().reluctance(),
             shift.shotlResponse()

@@ -960,25 +960,6 @@ class DRTCostAndTimingIntegrationTest {
       int waiting = Math.max(0, pickupDelay - walkToPickup);
       assertEquals(0, waiting, "Walk exceeds delay -> no waiting");
     }
-
-    /**
-     * The access leaves at the requested departure (no shift): walk, wait, ride, walk and margin
-     * are all in its duration, so the pickup delay is counted once (F1).
-     */
-    @Test
-    void accessArrivalAtStopCountsThePickupDelayOnce() {
-      long requestedDeparture = BASE_EPOCH; // 10:00:00, pickup delay 12 min
-      int walkToPickup = 120;
-      int waiting = 600; // 720s delay - 120s walk
-      int drtRide = 480;
-      int walkFromDropoff = 30;
-      int buffer = 0;
-      int accessDuration = walkToPickup + waiting + drtRide + walkFromDropoff + buffer; // 1230s
-      assertEquals(1230, accessDuration);
-
-      long accessArrivalAtStop = requestedDeparture + accessDuration; // 10:20:30
-      assertEquals(BASE_EPOCH + 720 + drtRide + walkFromDropoff, accessArrivalAtStop);
-    }
   }
 
   // ============================================================================

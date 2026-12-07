@@ -436,4 +436,57 @@ class DecorateWithDRTTest {
       service.estimateFailure()
     );
   }
+
+  /**
+   * Review finding: the latest dropoff is asked with a guessed walk to the platform (RAPTOR's 120 s
+   * street walk). An answer by that dropoff whose own walk is 240 s misses the 08:41 train with the
+   * 60 s margin; arrive-by has no estimate to fall back on, so the itinerary goes.
+   */
+  @Test
+  void aReTimedAccessWhoseOwnWalkMissesTheTrainIsNotOffered() {
+    var request = request(time("09:00"), true, 60);
+    var service = new FakeService(item ->
+      estimate(epoch(time("08:15")), epoch(time("08:38")), 60, 240)
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(carAccessAt(time("08:00"), time("08:41"), time("08:58")))
+    );
+
+    assertTrue(result.get(0).isFlaggedForDeletion());
+  }
+
+  /** In leave-at the same miss falls back to the before-RAPTOR estimate, which connects. */
+  @Test
+  void leaveAtFallsBackWhenTheReTimedWalkMissesTheTrain() {
+    var request = request(time("07:30"), false, 0);
+    var beforeRaptor = estimate(epoch(time("07:35")), epoch(time("07:45")), 120, 60);
+    // re-timed by 07:50 (train 07:51 - 60 s walk): dropoff 07:50 but a 180 s walk -> 07:53
+    var service = new FakeService(item ->
+      estimate(epoch(time("07:40")), epoch(time("07:50")), 120, 180)
+    );
+
+    var result = new DecorateWithDRT(List.of(service), request).filter(
+      List.of(drtAccess(beforeRaptor, time("07:30"), time("07:51"), time("08:10")))
+    );
+
+    var itinerary = result.get(0);
+    assertFalse(itinerary.isFlaggedForDeletion());
+    assertEquals(newTime(time("07:35")), drtLeg(itinerary).getStartTime(), "the 07:35 ride");
+  }
+
+  /** Review finding: an itinerary without a DRT leg is returned as RAPTOR built it. */
+  @Test
+  void anItineraryWithoutADrtLegIsNotTouched() {
+    var request = request(time("11:30"), true, 0);
+    var transit = newItinerary(A, T11_00).walk(60, B).bus(1, T11_10, T11_40, F).build();
+    var legsBefore = transit.getLegs();
+
+    var result = new DecorateWithDRT(List.of(new FakeService(item -> null)), request).filter(
+      List.of(transit)
+    );
+
+    assertFalse(result.get(0).isFlaggedForDeletion());
+    assertEquals(legsBefore, result.get(0).getLegs());
+  }
 }

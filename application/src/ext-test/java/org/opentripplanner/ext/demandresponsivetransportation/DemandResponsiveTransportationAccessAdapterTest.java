@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
+import org.opentripplanner.raptor.api.model.RaptorCostConverter;
 import org.opentripplanner.raptor.rangeraptor.lifecycle.LifeCycleEventPublisher;
 import org.opentripplanner.raptor.rangeraptor.lifecycle.LifeCycleSubscriptions;
 import org.opentripplanner.raptor.rangeraptor.transit.SlackProviderAdapter;
@@ -40,6 +41,7 @@ class DemandResponsiveTransportationAccessAdapterTest {
       waiting,
       margin,
       transferSlack,
+      1.0,
       2.0,
       1.0,
       null
@@ -80,6 +82,36 @@ class DemandResponsiveTransportationAccessAdapterTest {
     assertEquals(0, adapter(10, 0, 20, 0, 0, 120).durationInSeconds());
     assertEquals(0, DemandResponsiveTransportationAccessAdapter.raptorDurationSeconds(30, 120));
     assertEquals(30, DemandResponsiveTransportationAccessAdapter.raptorDurationSeconds(30, -5));
+  }
+
+  /**
+   * Raptor costs the time from the access arrival to the boarding as wait; the seconds taken off
+   * the duration fall in that time, so they are taken off the cost too: the path costs the same
+   * as without the compensation (review finding: no transfer slack counted twice).
+   */
+  @Test
+  void theCompensatedSecondsAreTakenOffTheCostToo() {
+    int real = adapter(506, 0, 609, 34, 0, 0).c1();
+
+    assertEquals(
+      real - RaptorCostConverter.toRaptorCost(120),
+      adapter(506, 0, 609, 34, 0, 120).c1()
+    );
+    assertEquals(
+      real - RaptorCostConverter.toRaptorCost(240),
+      DemandResponsiveTransportationAccessAdapter.raptorCost(real, 1149, 120, 2.0),
+      "at the request's wait reluctance"
+    );
+    assertEquals(
+      0,
+      DemandResponsiveTransportationAccessAdapter.raptorCost(
+        RaptorCostConverter.toRaptorCost(20),
+        30,
+        120,
+        1.0
+      ),
+      "only the seconds really taken off, never below zero"
+    );
   }
 
   @Test

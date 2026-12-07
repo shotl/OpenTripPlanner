@@ -199,7 +199,8 @@ public class DecorateWithDRT implements ItineraryListFilter {
     Itinerary i,
     Map<FetchParams, ShotlArrivalEstimateResponse> estimates
   ) {
-    if (i.isFlaggedForDeletion()) {
+    if (i.isFlaggedForDeletion() || !hasDrtOrCarLeg(i)) {
+      // An itinerary without a DRT leg (walk, transit with walk access) is not touched.
       return i;
     }
 
@@ -249,6 +250,13 @@ public class DecorateWithDRT implements ItineraryListFilter {
       }
     }
     return i;
+  }
+
+  private static boolean hasDrtOrCarLeg(Itinerary i) {
+    return i
+      .getLegs()
+      .stream()
+      .anyMatch(l -> l instanceof DRTLeg || (l instanceof StreetLeg sl && sl.getMode().isInCar()));
   }
 
   /** In arrive-by, an itinerary must end by the requested time (spec intermodal-fixes F3). */
@@ -351,7 +359,7 @@ public class DecorateWithDRT implements ItineraryListFilter {
     var beforeRaptor = leg instanceof DRTLeg drt ? drt.rideEstimate() : null;
     String rejected = retimed == null ? "no estimate by that dropoff" : null;
     if (retimed != null) {
-      rejected = rejectionOf(retimed, key.dropoffTime());
+      rejected = rejectionOf(retimed, key.dropoffTime(), firstTransitDeparture(leg, allLegs));
     }
 
     ShotlArrivalEstimateResponse chosen;
@@ -400,11 +408,16 @@ public class DecorateWithDRT implements ItineraryListFilter {
 
   /**
    * Why a re-timed access estimate does not serve its itinerary, or null when it does: a dropoff
-   * later than asked misses the train, and in leave-at the passenger does not leave (walk to the
-   * pickup) before the requested time.
+   * later than asked, or one whose own walk to the platform and the margin miss the train (the
+   * latest dropoff was asked with a guessed walk), and in leave-at the passenger does not leave
+   * (walk to the pickup) before the requested time.
    */
   @Nullable
-  private String rejectionOf(ShotlArrivalEstimateResponse estimate, Instant latestDropoff) {
+  private String rejectionOf(
+    ShotlArrivalEstimateResponse estimate,
+    Instant latestDropoff,
+    Instant departure
+  ) {
     if (
       estimate.user_expected_dropoff_time() == null || estimate.user_expected_pickup_time() == null
     ) {
@@ -412,6 +425,13 @@ public class DecorateWithDRT implements ItineraryListFilter {
     }
     if (estimate.user_expected_dropoff_time() > latestDropoff.getEpochSecond()) {
       return "dropoff later than asked";
+    }
+    long atThePlatform =
+      estimate.user_expected_dropoff_time() +
+      seconds(estimate.dropoff_walking_seconds()) +
+      accessBufferSeconds();
+    if (atThePlatform > departure.getEpochSecond()) {
+      return "its own walk to the platform misses the train";
     }
     long leaves = estimate.user_expected_pickup_time() - seconds(estimate.pickup_walking_seconds());
     if (!request.arriveBy() && leaves < request.dateTime().getEpochSecond()) {
@@ -530,6 +550,16 @@ public class DecorateWithDRT implements ItineraryListFilter {
       }
     }
     return Position.OTHER;
+  }
+
+  /** The departure of the first transit leg after an access leg. */
+  private static Instant firstTransitDeparture(Leg access, List<Leg> legs) {
+    for (int j = legs.indexOf(access) + 1; j < legs.size(); j++) {
+      if (legs.get(j).isTransitLeg()) {
+        return legs.get(j).getStartTime().toInstant();
+      }
+    }
+    throw new IllegalStateException("an access leg without a transit leg after it");
   }
 
   private int accessBufferSeconds() {

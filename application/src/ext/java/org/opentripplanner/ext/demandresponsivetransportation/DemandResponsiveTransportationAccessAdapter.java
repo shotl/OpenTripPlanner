@@ -42,6 +42,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
   private final int waitingSeconds;
   private final int accessBufferSeconds;
   private final int transferSlackSeconds;
+  private final double transferWaitReluctance;
   private final double walkReluctance;
   private final double carReluctance;
 
@@ -57,6 +58,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
     long waitingSeconds,
     int accessBufferSeconds,
     int transferSlackSeconds,
+    double transferWaitReluctance,
     double walkReluctance,
     double carReluctance,
     @Nullable ShotlArrivalEstimateResponse shotlResponse
@@ -70,6 +72,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
       (int) waitingSeconds,
       accessBufferSeconds,
       transferSlackSeconds,
+      transferWaitReluctance,
       walkReluctance,
       carReluctance,
       access.getLastState(),
@@ -89,6 +92,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
     this.waitingSeconds = other.waitingSeconds;
     this.accessBufferSeconds = other.accessBufferSeconds;
     this.transferSlackSeconds = other.transferSlackSeconds;
+    this.transferWaitReluctance = other.transferWaitReluctance;
     this.walkReluctance = other.walkReluctance;
     this.carReluctance = other.carReluctance;
     this.shotlResponse = other.shotlResponse;
@@ -103,6 +107,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
     int waitingSeconds,
     int accessBufferSeconds,
     int transferSlackSeconds,
+    double transferWaitReluctance,
     double walkReluctance,
     double carReluctance,
     State lastState,
@@ -118,14 +123,23 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
         accessBufferSeconds,
         transferSlackSeconds
       ),
-      computeGeneralizedCost(
-        walkToPickupSeconds,
-        drtDurationSeconds,
-        walkFromDropoffSeconds,
-        waitingSeconds,
+      raptorCost(
+        computeGeneralizedCost(
+          walkToPickupSeconds,
+          drtDurationSeconds,
+          walkFromDropoffSeconds,
+          waitingSeconds,
+          accessBufferSeconds,
+          walkReluctance,
+          carReluctance
+        ),
+        walkToPickupSeconds +
+        waitingSeconds +
+        drtDurationSeconds +
+        walkFromDropoffSeconds +
         accessBufferSeconds,
-        walkReluctance,
-        carReluctance
+        transferSlackSeconds,
+        transferWaitReluctance
       ),
       TimeAndCost.ZERO,
       lastState
@@ -137,6 +151,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
     this.waitingSeconds = waitingSeconds;
     this.accessBufferSeconds = accessBufferSeconds;
     this.transferSlackSeconds = transferSlackSeconds;
+    this.transferWaitReluctance = transferWaitReluctance;
     this.walkReluctance = walkReluctance;
     this.carReluctance = carReluctance;
     this.shotlResponse = shotlResponse;
@@ -164,6 +179,7 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
       this.waitingSeconds,
       this.accessBufferSeconds,
       this.transferSlackSeconds,
+      this.transferWaitReluctance,
       this.walkReluctance,
       this.carReluctance,
       this.getLastState(),
@@ -177,6 +193,26 @@ public final class DemandResponsiveTransportationAccessAdapter extends DefaultAc
    */
   static int raptorDurationSeconds(int doorToPlatformSeconds, int transferSlackSeconds) {
     return Math.max(0, doorToPlatformSeconds - Math.max(0, transferSlackSeconds));
+  }
+
+  /**
+   * The cost Raptor gets. Raptor costs the time from the access arrival to the boarding as wait
+   * ({@code waitReluctance} per second), and that time now includes the seconds taken off the
+   * duration, which the real cost already holds (walk, wait, ride, margin). They are taken off
+   * the cost too, so the path's cost is the real one (never below zero).
+   */
+  static int raptorCost(
+    int realCost,
+    int doorToPlatformSeconds,
+    int transferSlackSeconds,
+    double transferWaitReluctance
+  ) {
+    int removed =
+      doorToPlatformSeconds - raptorDurationSeconds(doorToPlatformSeconds, transferSlackSeconds);
+    return Math.max(
+      0,
+      realCost - RaptorCostConverter.toRaptorCost(removed * transferWaitReluctance)
+    );
   }
 
   @Override
