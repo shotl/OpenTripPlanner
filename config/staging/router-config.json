@@ -20,7 +20,7 @@
     },
     "routingDefaults": {
       "itineraryFilters": {
-        "minTransitDuration": "4m"
+        "minTransitDuration": "3m"
       }
     }
 }
