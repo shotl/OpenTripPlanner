@@ -147,6 +147,55 @@ public class TripRequestMapperTest implements PlanTestConstants {
     Map.of("streetMode", StreetMode.FLEXIBLE, "duration", MAX_FLEXIBLE)
   );
 
+  /** OTP's rule: a DRT reach limit above the server's limit for the mode is rejected. */
+  @Test
+  void rejectsADrtReachLimitAboveTheServersLimit() {
+    Map<String, Object> arguments = Map.of(
+      "drt",
+      Map.of("areaId", "area-1", "accessEgress", Map.of("maxDrtDuration", Duration.ofHours(2)))
+    );
+
+    assertThrows(IllegalArgumentException.class, () ->
+      TripRequestMapper.createRequest(executionContext(arguments))
+    );
+  }
+
+  /** Spec intermodal-fixes §4.10: the DRT reach limits map onto the access/egress limits. */
+  @Test
+  void mapsTheDrtReachLimits() {
+    Map<String, Object> arguments = Map.of(
+      "drt",
+      Map.of(
+        "areaId",
+        "area-1",
+        "accessEgress",
+        Map.of(
+          "maxWalkDuration",
+          Duration.ofMinutes(5),
+          "maxDrtDuration",
+          Duration.ofMinutes(10),
+          "maxDrtStopCount",
+          50
+        )
+      )
+    );
+
+    var accessEgress = TripRequestMapper.createRequest(executionContext(arguments))
+      .preferences()
+      .street()
+      .accessEgress();
+
+    assertEquals(Duration.ofMinutes(5), accessEgress.maxDuration().valueOf(StreetMode.WALK));
+    assertEquals(
+      Duration.ofMinutes(10),
+      accessEgress.maxDuration().valueOf(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION)
+    );
+    assertEquals(
+      50,
+      accessEgress.maxStopCountLimit().limitForMode(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION)
+    );
+  }
+
   @Test
   public void testMaxAccessEgressDurationForMode() {
     Map<String, Object> arguments = Map.of("maxAccessEgressDurationForMode", DURATIONS);

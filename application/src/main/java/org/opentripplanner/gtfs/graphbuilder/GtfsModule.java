@@ -149,9 +149,18 @@ public class GtfsModule implements GraphBuilderModule {
         OtpTransitServiceBuilder builder = mapper.getBuilder();
         var fareRulesService = mapper.getFareRulesService();
 
+        var feedLastServiceDate = builder.buildCalendarServiceData().getLastDate();
         builder.limitServiceDays(transitPeriodLimit);
 
-        calendarServiceData.add(builder.buildCalendarServiceData());
+        var feedCalendar = builder.buildCalendarServiceData();
+        // spec intermodal-fixes F11: say when each feed ends, and what the graph keeps of it
+        LOG.info(
+          "Feed {} last service date: {} (in the graph, within the transit service period: {})",
+          feedId,
+          feedLastServiceDate.map(Object::toString).orElse("none"),
+          feedCalendar.getLastDate().map(Object::toString).orElse("none")
+        );
+        calendarServiceData.add(feedCalendar);
 
         if (OTPFeature.FlexRouting.isOn()) {
           builder.getFlexTripsById().addAll(FlexTripsMapper.createFlexTrips(builder, issueStore));

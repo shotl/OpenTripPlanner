@@ -37,6 +37,7 @@ public class GraphQLUtils {
       case OUTSIDE_BOUNDS -> GraphQLRoutingErrorCode.OUTSIDE_BOUNDS;
       case OUTSIDE_SERVICE_PERIOD -> GraphQLRoutingErrorCode.OUTSIDE_SERVICE_PERIOD;
       case WALKING_BETTER_THAN_TRANSIT -> GraphQLRoutingErrorCode.WALKING_BETTER_THAN_TRANSIT;
+      case DRT_ESTIMATE_FAILED -> GraphQLRoutingErrorCode.DRT_ESTIMATE_FAILED;
     };
   }
 

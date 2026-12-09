@@ -14,12 +14,16 @@ import java.util.Map;
 import javax.annotation.Nullable;
 import org.opentripplanner.apis.gtfs.GraphQLRequestContext;
 import org.opentripplanner.apis.gtfs.generated.GraphQLTypes;
+import org.opentripplanner.apis.support.mapping.DrtAccessEgressMapper;
 import org.opentripplanner.framework.graphql.GraphQLUtils;
 import org.opentripplanner.model.GenericLocation;
+import org.opentripplanner.routing.algorithm.filterchain.api.TransitGeneralizedCostFilterParams;
 import org.opentripplanner.routing.api.request.DemandResponsiveExtData;
 import org.opentripplanner.routing.api.request.PassengerFareType;
 import org.opentripplanner.routing.api.request.Passengers;
 import org.opentripplanner.routing.api.request.RouteRequest;
+import org.opentripplanner.routing.api.request.framework.CostLinearFunction;
+import org.opentripplanner.routing.api.request.preference.AccessEgressPreferences;
 import org.opentripplanner.routing.api.request.preference.ItineraryFilterPreferences;
 import org.opentripplanner.routing.api.request.preference.RoutingPreferences;
 import org.opentripplanner.transit.model.framework.FeedScopedId;
@@ -36,6 +40,8 @@ public class RouteRequestMapper {
     GraphQLRequestContext context
   ) {
     RouteRequest request = context.defaultRouteRequest();
+    // the server's limits, before this request changes them
+    var configuredAccessEgress = request.preferences().street().accessEgress();
     var args = new GraphQLTypes.GraphQLQueryTypePlanConnectionArgs(environment.getArguments());
     var dateTime = args.getGraphQLDateTime();
     if (dateTime.getGraphQLEarliestDeparture() != null) {
@@ -78,6 +84,7 @@ public class RouteRequestMapper {
 
     setDrtInput(
       request,
+      configuredAccessEgress,
       args.getGraphQLDrt(),
       drtRequestId(environment),
       drtAreaTimezone(environment)
@@ -145,6 +152,37 @@ public class RouteRequestMapper {
         filters.getGraphQLGroupedOtherThanSameLegsMaxCostMultiplier()
       );
     }
+    var minTransitDuration = filters.getGraphQLMinTransitDuration();
+    if (minTransitDuration != null) {
+      // zero turns the filter off (spec intermodal-fixes F6)
+      filterPreferences.withMinTransitDuration(
+        minTransitDuration.isZero() ? null : minTransitDuration
+      );
+    }
+    var transitCostLimit = filters.getGraphQLTransitCostLimit();
+    if (isSet(transitCostLimit)) {
+      var relax = transitCostLimit.getGraphQLIntervalRelaxFactor() != null
+        ? transitCostLimit.getGraphQLIntervalRelaxFactor()
+        : filterPreferences.original().transitGeneralizedCostLimit().intervalRelaxFactor();
+      filterPreferences.withTransitGeneralizedCostLimit(
+        new TransitGeneralizedCostFilterParams(costLimit(transitCostLimit), relax)
+      );
+    }
+    var transitVsDirectCostLimit = filters.getGraphQLTransitVsDirectCostLimit();
+    if (isSet(transitVsDirectCostLimit)) {
+      filterPreferences.withRemoveTransitWithHigherCostThanBestOnStreetOnly(
+        costLimit(transitVsDirectCostLimit)
+      );
+    }
+  }
+
+  /** The generated types build an empty input when the argument is absent. */
+  private static boolean isSet(@Nullable GraphQLTypes.GraphQLPlanCostLimitInput limit) {
+    return limit != null && limit.getGraphQLConstant() != null && limit.getGraphQLFactor() != null;
+  }
+
+  private static CostLinearFunction costLimit(GraphQLTypes.GraphQLPlanCostLimitInput limit) {
+    return CostLinearFunction.of(limit.getGraphQLConstant(), limit.getGraphQLFactor());
   }
 
   private static void setStreetPreferences(
@@ -227,12 +265,26 @@ public class RouteRequestMapper {
 
   private static void setDrtInput(
     RouteRequest request,
+    AccessEgressPreferences configuredAccessEgress,
     GraphQLTypes.GraphQLDrtInput drtInput,
     @Nullable String requestId,
     @Nullable String areaTimezone
   ) {
+    if (drtInput == null) {
+      return;
+    }
+    var accessEgress = drtInput.getGraphQLAccessEgress();
+    if (accessEgress != null) {
+      DrtAccessEgressMapper.map(
+        request,
+        configuredAccessEgress,
+        accessEgress.getGraphQLMaxWalkDuration(),
+        accessEgress.getGraphQLMaxDrtDuration(),
+        accessEgress.getGraphQLMaxDrtStopCount()
+      );
+    }
     // Check if drtInput has meaningful data (not just an empty object from the code generator)
-    if (drtInput == null || !hasDrtData(drtInput)) {
+    if (!hasDrtData(drtInput)) {
       return;
     }
 

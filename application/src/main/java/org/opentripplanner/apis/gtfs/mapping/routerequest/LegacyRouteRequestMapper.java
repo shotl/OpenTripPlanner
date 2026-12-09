@@ -17,6 +17,7 @@ import org.opentripplanner.api.parameter.QualifiedMode;
 import org.opentripplanner.api.parameter.QualifiedModeSet;
 import org.opentripplanner.apis.gtfs.GraphQLRequestContext;
 import org.opentripplanner.apis.gtfs.generated.GraphQLTypes;
+import org.opentripplanner.apis.support.mapping.DrtAccessEgressMapper;
 import org.opentripplanner.framework.graphql.GraphQLUtils;
 import org.opentripplanner.framework.time.ZoneIdFallback;
 import org.opentripplanner.model.GenericLocation;
@@ -24,6 +25,7 @@ import org.opentripplanner.routing.api.request.DemandResponsiveExtData;
 import org.opentripplanner.routing.api.request.Passengers;
 import org.opentripplanner.routing.api.request.RouteRequest;
 import org.opentripplanner.routing.api.request.framework.CostLinearFunction;
+import org.opentripplanner.routing.api.request.preference.AccessEgressPreferences;
 import org.opentripplanner.routing.api.request.preference.ItineraryFilterDebugProfile;
 import org.opentripplanner.routing.api.request.preference.VehicleParkingPreferences;
 import org.opentripplanner.routing.api.request.preference.VehicleRentalPreferences;
@@ -41,6 +43,8 @@ public class LegacyRouteRequestMapper {
     GraphQLRequestContext context
   ) {
     RouteRequest request = context.defaultRouteRequest();
+    // the server's limits, before this request changes them
+    var configuredAccessEgress = request.preferences().street().accessEgress();
 
     CallerWithEnvironment callWith = new CallerWithEnvironment(environment);
 
@@ -244,7 +248,7 @@ public class LegacyRouteRequestMapper {
       request.setLocale(GraphQLUtils.getLocale(environment, v))
     );
 
-    setDrtInput(request, environment.getArgument("drt"));
+    setDrtInput(request, configuredAccessEgress, environment.getArgument("drt"));
 
     return request;
   }
@@ -330,9 +334,18 @@ public class LegacyRouteRequestMapper {
   }
 
   @SuppressWarnings("unchecked")
-  private static void setDrtInput(RouteRequest request, Object drtInput) {
+  private static void setDrtInput(
+    RouteRequest request,
+    AccessEgressPreferences configuredAccessEgress,
+    Object drtInput
+  ) {
     if (drtInput != null) {
       Map<String, Object> drtMap = (Map<String, Object>) drtInput;
+      DrtAccessEgressMapper.map(
+        request,
+        configuredAccessEgress,
+        (Map<String, Object>) drtMap.get("accessEgress")
+      );
 
       Map<String, Object> passengersMap = (Map<String, Object>) drtMap.get("passengers");
 

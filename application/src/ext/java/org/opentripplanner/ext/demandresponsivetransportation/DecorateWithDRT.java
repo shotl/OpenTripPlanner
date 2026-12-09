@@ -2,14 +2,13 @@ package org.opentripplanner.ext.demandresponsivetransportation;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.opentripplanner.ext.demandresponsivetransportation.model.DRTLeg;
 import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
@@ -23,29 +22,71 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * This filter decorates car dropoff/pickup legs with information from DRT services and
- * adds information about the price and arrival time of the vehicle.
- * <p>
- * Before making any API calls, all car legs across all itineraries are scanned and
- * deduplicated by their rounded cache key (coordinates ~10m, pickup time ~5min).
- * Only unique estimates are fetched concurrently, then the responses are distributed
- * back to all legs that share the same key. This eliminates duplicate API calls that
- * previously occurred when multiple itineraries had egress legs to the same stop at
- * similar times.
+ * Decorates the car legs of RAPTOR's itineraries with the DRT provider's estimates, before any
+ * other filter, so the filter chain ranks and crops on real times and costs.
+ * <ul>
+ *   <li><b>Access</b> (a car leg before the first transit leg): asked again by its latest dropoff,
+ *   the first transit departure minus the Shotl → transit margin minus the walk from the dropoff
+ *   to the platform, so each itinerary gets a DRT ride timed to its own first train. In leave-at
+ *   the passenger never leaves before the requested time: when the re-timed ride would need
+ *   that, or the provider answers no ride by that dropoff, the itinerary keeps the estimate the
+ *   access shifting took before RAPTOR (if that one connects; in arrive-by it was asked by dropoff
+ *   at the requested time, so it still arrives by then). A dropoff later than
+ *   asked does not serve the itinerary.</li>
+ *   <li><b>Egress</b> (a car leg after a transit leg): asked by its pickup, the transit arrival
+ *   plus the walk and the egress margin.</li>
+ *   <li>Any other car leg: asked by its pickup at the requested time.</li>
+ * </ul>
+ * All of them go in one batch per call of this filter: every leg is collected first, deduplicated
+ * by its exact places and time, fetched once, and the answers are applied without further I/O.
+ * Every DRT leg then becomes walk, DRT, walk ({@link DrtFinalLegs}), and a connection the real
+ * times cannot make removes the itinerary.
  */
 public class DecorateWithDRT implements ItineraryListFilter {
 
   private static final Logger LOG = LoggerFactory.getLogger(DecorateWithDRT.class);
 
   public static final String NO_DRT_AVAILABLE = "no-drt-available";
+  /**
+   * An arrive-by itinerary that, with the real DRT times, ends after the requested time: it no
+   * longer answers the request, so it is removed before ranking and cropping.
+   */
+  public static final String DRT_ARRIVES_LATE = "drt-arrives-late";
   private final List<DemandResponsiveTransportationService> drtServices;
   private final RouteRequest request;
 
   /**
-   * Original (non-rounded) parameters for a DRT estimate API call.
-   * One instance is kept per unique {@link DrtEstimateRequest} cache key.
+   * Original (non-rounded) parameters for a DRT estimate API call: a pickup time, or the latest
+   * dropoff time of an access timed to its train. One instance is kept per unique call.
    */
-  private record FetchParams(WgsCoordinate from, WgsCoordinate to, Instant pickupTime) {}
+  private record FetchParams(
+    WgsCoordinate from,
+    WgsCoordinate to,
+    @Nullable Instant pickupTime,
+    @Nullable Instant dropoffTime
+  ) {
+    static FetchParams byPickup(WgsCoordinate from, WgsCoordinate to, Instant pickupTime) {
+      return new FetchParams(from, to, pickupTime, null);
+    }
+
+    static FetchParams byDropoff(WgsCoordinate from, WgsCoordinate to, Instant dropoffTime) {
+      return new FetchParams(from, to, null, dropoffTime);
+    }
+
+    DrtEstimateItem toItem() {
+      return new DrtEstimateItem(from, to, pickupTime, dropoffTime);
+    }
+  }
+
+  /** Where a car leg sits in its itinerary. */
+  private enum Position {
+    /** Before the first transit leg, with a transit leg after it. */
+    ACCESS,
+    /** After a transit leg. */
+    EGRESS,
+    /** No transit leg in the itinerary. */
+    OTHER,
+  }
 
   public DecorateWithDRT(
     List<DemandResponsiveTransportationService> drtServices,
@@ -64,12 +105,10 @@ public class DecorateWithDRT implements ItineraryListFilter {
   }
 
   /**
-   * Three-phase decoration: collect unique requests, fetch concurrently, apply results.
+   * Three-phase decoration: collect unique requests, fetch them in one batch, apply results.
    * <p>
-   * Deduplication uses exact coordinates and pickup times (no rounding). Two legs that
-   * map to the exact same API call parameters share one fetch. The per-request cache
-   * (which uses rounded keys) still sits in the call chain for access shifting, but
-   * decoration no longer depends on it.
+   * Deduplication uses exact coordinates and times (no rounding). Two legs that map to the exact
+   * same API call parameters share one fetch.
    */
   private List<Itinerary> decorateWithDeduplication(
     List<Itinerary> itineraries,
@@ -79,35 +118,32 @@ public class DecorateWithDRT implements ItineraryListFilter {
     var uniqueRequests = new LinkedHashMap<FetchParams, FetchParams>();
     var extData = request.demandResponsiveExtData();
     int totalCarLegs = 0;
+    int accessLegs = 0;
 
-    int egressBufferSeconds = extData != null ? extData.egressBufferSeconds() : 0;
     for (var itinerary : itineraries) {
       if (itinerary.isFlaggedForDeletion()) continue;
-      for (var leg : itinerary.getLegs()) {
-        if (leg instanceof DRTLeg) continue;
-        if (leg instanceof StreetLeg sl && sl.getMode().isInCar()) {
-          totalCarLegs++;
-          boolean isEgress = isEgressLeg(leg, itinerary.getLegs());
-          var pickupTime = isEgress
-            ? leg.getStartTime().toInstant().plusSeconds(egressBufferSeconds)
-            : request.dateTime();
-          var key = fetchParams(leg, itinerary.getLegs(), isEgress, pickupTime);
-          uniqueRequests.putIfAbsent(key, key);
+      var legs = itinerary.getLegs();
+      for (var leg : legs) {
+        var key = fetchParams(leg, legs);
+        if (key == null) continue;
+        totalCarLegs++;
+        if (key.dropoffTime() != null) {
+          accessLegs++;
         }
+        uniqueRequests.putIfAbsent(key, key);
       }
     }
 
     if (uniqueRequests.isEmpty()) {
       // Nothing left to estimate, but legs the access shifting already estimated still
       // become the final legs.
-      return finalLegs()
-        ? itineraries.stream().map(i -> applyEstimates(i, Map.of())).toList()
-        : itineraries;
+      return itineraries.stream().map(i -> applyEstimates(i, Map.of())).toList();
     }
 
     LOG.info(
-      "[DRT] decoration | totalCarLegs={} | uniqueEstimates={}",
+      "[DRT] decoration | totalCarLegs={} | accessLegsTimedToTheirTrain={} | uniqueEstimates={}",
       totalCarLegs,
+      accessLegs,
       uniqueRequests.size()
     );
 
@@ -131,36 +167,27 @@ public class DecorateWithDRT implements ItineraryListFilter {
       extData.acceptLanguage(),
       extData.requestId(),
       extData.areaTimezone(),
-      requested.stream().map(p -> new DrtEstimateItem(p.from(), p.to(), p.pickupTime())).toList()
+      requested.stream().map(FetchParams::toItem).toList()
     );
-    var fetched = new LinkedHashMap<FetchParams, ShotlArrivalEstimateResponse>();
-    for (int i = 0; i < requested.size(); i++) {
-      fetched.put(requested.get(i), i < responses.size() ? responses.get(i) : null);
-    }
 
     var estimates = new HashMap<FetchParams, ShotlArrivalEstimateResponse>();
-    for (var entry : fetched.entrySet()) {
-      var params = entry.getKey();
-      var response = entry.getValue();
+    for (int i = 0; i < requested.size(); i++) {
+      var params = requested.get(i);
+      var response = i < responses.size() ? responses.get(i) : null;
       estimates.put(params, response);
       if (response != null) {
-        long walkToPickup = response.pickup_walking_seconds() != null
-          ? response.pickup_walking_seconds()
-          : 0L;
-        long walkFromDropoff = response.dropoff_walking_seconds() != null
-          ? response.dropoff_walking_seconds()
-          : 0L;
         LOG.info(
-          "[DRT] decoration estimate | from=({},{}) → ({},{}) | pickupTime={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s",
+          "[DRT] decoration estimate | from=({},{}) → ({},{}) | pickupTime={} | dropoffTime={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s",
           params.from().latitude(),
           params.from().longitude(),
           params.to().latitude(),
           params.to().longitude(),
           params.pickupTime(),
+          params.dropoffTime(),
           response.user_expected_pickup_time(),
           response.user_expected_dropoff_time(),
-          walkToPickup,
-          walkFromDropoff
+          seconds(response.pickup_walking_seconds()),
+          seconds(response.dropoff_walking_seconds())
         );
       }
     }
@@ -173,40 +200,69 @@ public class DecorateWithDRT implements ItineraryListFilter {
     Itinerary i,
     Map<FetchParams, ShotlArrivalEstimateResponse> estimates
   ) {
-    if (i.isFlaggedForDeletion()) {
+    if (i.isFlaggedForDeletion() || !hasDrtOrCarLeg(i)) {
+      // An itinerary without a DRT leg (walk, transit with walk access) is not touched.
       return i;
     }
 
     var allLegs = i.getLegs();
-    var decoratedLegs = allLegs
-      .stream()
-      .map(leg -> decorateLegFromEstimates(i, leg, allLegs, estimates))
-      .toList();
-
-    if (!i.isFlaggedForDeletion()) {
-      var fixedLegs = fixTemporalOverlaps(decoratedLegs);
-      updateEgressGeneralizedCost(i, allLegs, fixedLegs);
-      i.setLegs(fixedLegs);
-      if (finalLegs()) {
-        var extData = request.demandResponsiveExtData();
-        var finals = DrtFinalLegs.build(
-          fixedLegs,
-          extData.accessBufferSeconds(),
-          extData.egressBufferSeconds(),
-          request.preferences().walk().reluctance()
-        );
-        if (finals.isEmpty()) {
-          LOG.info(
-            "[DRT] itinerary removed: a DRT leg cannot make its connection with the real times"
-          );
-          flagForDeletion(i);
-        } else {
-          i.setLegs(finals.get());
-        }
+    var decoratedLegs = new ArrayList<Leg>(allLegs.size());
+    int costDelta = 0;
+    for (var leg : allLegs) {
+      var decorated = decorateLegFromEstimates(i, leg, allLegs, estimates);
+      if (decorated != leg && position(leg, allLegs) != Position.OTHER) {
+        costDelta += costDelta(leg, decorated, allLegs);
+      }
+      decoratedLegs.add(decorated);
+      if (i.isFlaggedForDeletion()) {
+        return i;
       }
     }
 
+    var fixedLegs = fixTemporalOverlaps(decoratedLegs);
+    if (costDelta != 0 && i.getGeneralizedCost() != Itinerary.UNKNOWN) {
+      i.setGeneralizedCost(i.getGeneralizedCost() + costDelta);
+    }
+    i.setLegs(fixedLegs);
+    var extData = request.demandResponsiveExtData();
+    var finals = DrtFinalLegs.build(
+      fixedLegs,
+      extData != null ? extData.accessBufferSeconds() : 0,
+      extData != null ? extData.egressBufferSeconds() : 0,
+      request.preferences().walk().reluctance()
+    );
+    if (finals.isEmpty()) {
+      LOG.info("[DRT] itinerary removed: a DRT leg cannot make its connection with the real times");
+      flagForDeletion(i);
+    } else {
+      i.setLegs(finals.get());
+      if (arrivesAfterTheRequestedTime(i)) {
+        LOG.info(
+          "[DRT] itinerary removed: arrive-by asked for {} and the real DRT times end at {}",
+          request.dateTime(),
+          i.endTime()
+        );
+        i.flagForDeletion(
+          new SystemNotice(
+            DRT_ARRIVES_LATE,
+            "This itinerary is marked as deleted by the " + DRT_ARRIVES_LATE + " filter."
+          )
+        );
+      }
+    }
     return i;
+  }
+
+  private static boolean hasDrtOrCarLeg(Itinerary i) {
+    return i
+      .getLegs()
+      .stream()
+      .anyMatch(l -> l instanceof DRTLeg || (l instanceof StreetLeg sl && sl.getMode().isInCar()));
+  }
+
+  /** In arrive-by, an itinerary must end by the requested time (spec intermodal-fixes F3). */
+  private boolean arrivesAfterTheRequestedTime(Itinerary i) {
+    return request.arriveBy() && i.endTime().toInstant().isAfter(request.dateTime());
   }
 
   private Leg decorateLegFromEstimates(
@@ -215,50 +271,47 @@ public class DecorateWithDRT implements ItineraryListFilter {
     List<Leg> allLegs,
     Map<FetchParams, ShotlArrivalEstimateResponse> estimates
   ) {
-    if (leg instanceof DRTLeg) {
-      return leg;
-    }
     if (!(leg instanceof StreetLeg sl) || !sl.getMode().isInCar()) {
       return leg;
     }
+    var position = position(leg, allLegs);
+    if (position == Position.ACCESS) {
+      return decorateAccessLeg(i, sl, allLegs, estimates);
+    }
+    if (leg instanceof DRTLeg) {
+      return leg;
+    }
 
-    boolean isEgress = isEgressLeg(leg, allLegs);
-    int egressBuffer = (request.demandResponsiveExtData() != null)
-      ? request.demandResponsiveExtData().egressBufferSeconds()
-      : 0;
-    var pickupTime = isEgress
-      ? leg.getStartTime().toInstant().plusSeconds(egressBuffer)
-      : request.dateTime();
-    var key = fetchParams(leg, allLegs, isEgress, pickupTime);
-
+    boolean isEgress = position == Position.EGRESS;
+    var key = fetchParams(leg, allLegs);
     var drtEstimationResponse = estimates.get(key);
 
     if (drtEstimationResponse == null) {
       LOG.warn(
         "[DRT] No estimate available for {} leg from ({},{}) to ({},{}) at {} — flagging itinerary for deletion",
-        isEgress ? "egress" : "access",
+        isEgress ? "egress" : "direct",
         leg.getFrom().coordinate.latitude(),
         leg.getFrom().coordinate.longitude(),
         leg.getTo().coordinate.latitude(),
         leg.getTo().coordinate.longitude(),
-        pickupTime
+        key.pickupTime()
       );
       flagForDeletion(i);
       return leg;
     }
 
-    if (!finalLegs() && isTemporallyInfeasible(leg, allLegs, drtEstimationResponse, isEgress)) {
-      flagForDeletion(i);
-      return leg;
-    }
-
-    var legType = isEgress ? "egress" : "access";
     long waitingSeconds;
     int legCost;
     DRTLeg drtLeg;
     if (isEgress) {
       var legStartTime = leg.getStartTime();
-      waitingSeconds = DRTLeg.computeWaitingSeconds(drtEstimationResponse, legStartTime);
+      // The wait is counted from when the passenger sets off from the transit stop (the start of
+      // the street walk the final legs replace by the provider's walk), so no second goes
+      // uncharged now that the cost takes that walk off.
+      waitingSeconds = DRTLeg.computeWaitingSeconds(
+        drtEstimationResponse,
+        DrtFinalLegs.setOffTime(allLegs, allLegs.indexOf(leg))
+      );
       legCost = DRTLeg.computeGeneralizedCost(
         drtEstimationResponse,
         request.preferences().walk().reluctance(),
@@ -279,14 +332,14 @@ public class DecorateWithDRT implements ItineraryListFilter {
 
     LOG.info(
       "[DRT] {} leg decorated | from=({},{}) → ({},{}) | legStartTime={} | desiredPickupTime={} | egressBuffer={}s | shotlExpectedPickup={} | shotlExpectedDropoff={} | walkToPickup={}s | waitingSeconds={}s | cost={}",
-      legType,
+      isEgress ? "egress" : "direct",
       leg.getFrom().coordinate.latitude(),
       leg.getFrom().coordinate.longitude(),
       leg.getTo().coordinate.latitude(),
       leg.getTo().coordinate.longitude(),
       leg.getStartTime().toInstant(),
-      pickupTime,
-      isEgress ? egressBuffer : 0,
+      key.pickupTime(),
+      isEgress ? egressBufferSeconds() : 0,
       Instant.ofEpochSecond(drtEstimationResponse.user_expected_pickup_time()),
       Instant.ofEpochSecond(drtEstimationResponse.user_expected_dropoff_time()),
       drtEstimationResponse.pickup_walking_seconds(),
@@ -297,45 +350,245 @@ public class DecorateWithDRT implements ItineraryListFilter {
     return drtLeg;
   }
 
-  private boolean finalLegs() {
-    var extData = request.demandResponsiveExtData();
-    return extData != null && extData.finalLegs();
+  /**
+   * The access leg of an itinerary with the ride timed to its first train (F2, F4): the estimate
+   * asked by the latest dropoff, when it serves the itinerary; else the estimate the access
+   * shifting took before RAPTOR (leave-at: by pickup at the requested time; arrive-by: by dropoff
+   * at the requested time), if it connects; else no access, and the itinerary goes.
+   */
+  private Leg decorateAccessLeg(
+    Itinerary i,
+    StreetLeg leg,
+    List<Leg> allLegs,
+    Map<FetchParams, ShotlArrivalEstimateResponse> estimates
+  ) {
+    var key = fetchParams(leg, allLegs);
+    var retimed = estimates.get(key);
+    var beforeRaptor = leg instanceof DRTLeg drt ? drt.rideEstimate() : null;
+    String rejected = retimed == null ? "no estimate by that dropoff" : null;
+    if (retimed != null) {
+      rejected = rejectionOf(retimed, key.dropoffTime(), firstTransitDeparture(leg, allLegs));
+    }
+
+    ShotlArrivalEstimateResponse chosen;
+    if (rejected == null) {
+      chosen = retimed;
+    } else if (beforeRaptor != null) {
+      chosen = beforeRaptor;
+    } else {
+      LOG.warn(
+        "[DRT] access from ({},{}) to ({},{}) by dropoff {}: {} — flagging itinerary for deletion",
+        key.from().latitude(),
+        key.from().longitude(),
+        key.to().latitude(),
+        key.to().longitude(),
+        key.dropoffTime(),
+        rejected
+      );
+      flagForDeletion(i);
+      return leg;
+    }
+
+    LOG.info(
+      "[DRT] access leg timed to its train | from=({},{}) → ({},{}) | latestDropoff={} | {} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s",
+      key.from().latitude(),
+      key.from().longitude(),
+      key.to().latitude(),
+      key.to().longitude(),
+      key.dropoffTime(),
+      chosen == retimed ? "re-timed" : "kept the estimate taken before RAPTOR (" + rejected + ")",
+      Instant.ofEpochSecond(chosen.user_expected_pickup_time()),
+      Instant.ofEpochSecond(chosen.user_expected_dropoff_time()),
+      seconds(chosen.pickup_walking_seconds()),
+      seconds(chosen.dropoff_walking_seconds())
+    );
+
+    if (chosen == beforeRaptor) {
+      return leg;
+    }
+    int legCost = DRTLeg.computeGeneralizedCost(
+      chosen,
+      request.preferences().walk().reluctance(),
+      request.preferences().car().reluctance()
+    );
+    return new DRTLeg(leg, chosen, legCost);
   }
 
   /**
-   * The points a car leg's estimate is asked for. The final legs ask from the passenger's point
-   * and the transit stop (the access from the origin to the stop it boards, the egress from the
-   * stop it alights at to the destination), so the provider's walking seconds cover the whole
-   * walk; older callers get the car leg's own ends.
+   * Why a re-timed access estimate does not serve its itinerary, or null when it does: a dropoff
+   * later than asked, or one whose own walk to the platform and the margin miss the train (the
+   * latest dropoff was asked with a guessed walk), and in leave-at the passenger does not leave
+   * (walk to the pickup) before the requested time.
    */
-  private FetchParams fetchParams(Leg leg, List<Leg> legs, boolean isEgress, Instant pickupTime) {
-    if (!finalLegs()) {
-      return new FetchParams(leg.getFrom().coordinate, leg.getTo().coordinate, pickupTime);
+  @Nullable
+  private String rejectionOf(
+    ShotlArrivalEstimateResponse estimate,
+    Instant latestDropoff,
+    Instant departure
+  ) {
+    if (
+      estimate.user_expected_dropoff_time() == null || estimate.user_expected_pickup_time() == null
+    ) {
+      return "an estimate without times";
     }
+    if (estimate.user_expected_dropoff_time() > latestDropoff.getEpochSecond()) {
+      return "dropoff later than asked";
+    }
+    long atThePlatform =
+      estimate.user_expected_dropoff_time() +
+      seconds(estimate.dropoff_walking_seconds()) +
+      accessBufferSeconds();
+    if (atThePlatform > departure.getEpochSecond()) {
+      return "its own walk to the platform misses the train";
+    }
+    long leaves = estimate.user_expected_pickup_time() - seconds(estimate.pickup_walking_seconds());
+    if (!request.arriveBy() && leaves < request.dateTime().getEpochSecond()) {
+      return "would leave before the requested time";
+    }
+    return null;
+  }
+
+  /**
+   * The change of generalized cost when a leg is replaced by its DRT leg: the DRT leg's cost
+   * minus what the itinerary carried for the leg. An access estimated before RAPTOR carried its
+   * waiting at the pickup (at the requested time) too, and its walks were already the provider's.
+   * A car leg carried its street cost, and the street walks next to it carried theirs: the final
+   * legs replace those walks by the provider's, which the DRT leg's cost counts, so they are
+   * taken off too and each walk is counted once.
+   */
+  private int costDelta(Leg original, Leg decorated, List<Leg> legs) {
+    if (!(decorated instanceof DRTLeg drt)) {
+      return 0;
+    }
+    if (original instanceof DRTLeg before) {
+      long waitingBefore = Math.max(
+        0,
+        before.rideEstimate().user_expected_pickup_time() -
+        seconds(before.rideEstimate().pickup_walking_seconds()) -
+        request.dateTime().getEpochSecond()
+      );
+      return drt.getGeneralizedCost() - (before.getGeneralizedCost() + (int) waitingBefore);
+    }
+    return (
+      drt.getGeneralizedCost() -
+      original.getGeneralizedCost() -
+      DrtFinalLegs.replacedWalkCost(legs, legs.indexOf(original))
+    );
+  }
+
+  /**
+   * The estimate a car leg is asked for, or null for a leg that needs none (not a car leg, or a
+   * DRT leg already estimated that is not an access to time to its train). Asked from the
+   * passenger's point and the transit stop (the access from the origin to the stop it boards,
+   * the egress from the stop it alights at to the destination), so the provider's walking
+   * seconds cover the whole walk.
+   */
+  @Nullable
+  private FetchParams fetchParams(Leg leg, List<Leg> legs) {
+    if (!(leg instanceof StreetLeg sl) || !sl.getMode().isInCar()) {
+      return null;
+    }
+    var position = position(leg, legs);
     int index = legs.indexOf(leg);
-    WgsCoordinate from;
-    WgsCoordinate to;
-    if (isEgress) {
-      from = leg.getFrom().coordinate;
-      for (int j = index - 1; j >= 0; j--) {
-        if (legs.get(j).isTransitLeg()) {
-          from = legs.get(j).getTo().coordinate;
-          break;
+    switch (position) {
+      case ACCESS -> {
+        WgsCoordinate to = leg.getTo().coordinate;
+        Leg firstTransit = null;
+        for (int j = index + 1; j < legs.size(); j++) {
+          if (legs.get(j).isTransitLeg()) {
+            firstTransit = legs.get(j);
+            to = firstTransit.getFrom().coordinate;
+            break;
+          }
         }
+        var latestDropoff = firstTransit
+          .getStartTime()
+          .toInstant()
+          .minusSeconds(accessBufferSeconds())
+          .minusSeconds(walkToPlatformSeconds(leg, legs, index));
+        return FetchParams.byDropoff(legs.get(0).getFrom().coordinate, to, latestDropoff);
       }
-      to = legs.get(legs.size() - 1).getTo().coordinate;
-    } else {
-      from = legs.get(0).getFrom().coordinate;
-      to = leg.getTo().coordinate;
-      for (int j = index + 1; j < legs.size(); j++) {
-        if (legs.get(j).isTransitLeg()) {
-          to = legs.get(j).getFrom().coordinate;
-          break;
+      case EGRESS -> {
+        if (leg instanceof DRTLeg) {
+          return null;
         }
-        to = legs.get(j).getTo().coordinate;
+        WgsCoordinate from = leg.getFrom().coordinate;
+        for (int j = index - 1; j >= 0; j--) {
+          if (legs.get(j).isTransitLeg()) {
+            from = legs.get(j).getTo().coordinate;
+            break;
+          }
+        }
+        var to = legs.get(legs.size() - 1).getTo().coordinate;
+        var pickupTime = leg.getStartTime().toInstant().plusSeconds(egressBufferSeconds());
+        return FetchParams.byPickup(from, to, pickupTime);
+      }
+      default -> {
+        if (leg instanceof DRTLeg) {
+          return null;
+        }
+        return FetchParams.byPickup(
+          legs.get(0).getFrom().coordinate,
+          legs.get(legs.size() - 1).getTo().coordinate,
+          request.dateTime()
+        );
       }
     }
-    return new FetchParams(from, to, pickupTime);
+  }
+
+  /**
+   * The walk from the dropoff to the platform, which the dropoff must leave time for. It is not
+   * known before the estimate: taken from the estimate of the same station before RAPTOR when
+   * there is one, else from the walk RAPTOR's own access path drew after the car.
+   */
+  private static long walkToPlatformSeconds(Leg carLeg, List<Leg> legs, int index) {
+    if (carLeg instanceof DRTLeg drt && drt.rideEstimate().dropoff_walking_seconds() != null) {
+      return Math.max(0, drt.rideEstimate().dropoff_walking_seconds());
+    }
+    long walk = 0;
+    for (int j = index + 1; j < legs.size() && !legs.get(j).isTransitLeg(); j++) {
+      walk += Math.max(0, legs.get(j).getDuration().toSeconds());
+    }
+    return walk;
+  }
+
+  private static Position position(Leg leg, List<Leg> legs) {
+    int index = legs.indexOf(leg);
+    for (int j = 0; j < index; j++) {
+      if (legs.get(j).isTransitLeg()) {
+        return Position.EGRESS;
+      }
+    }
+    for (int j = index + 1; j < legs.size(); j++) {
+      if (legs.get(j).isTransitLeg()) {
+        return Position.ACCESS;
+      }
+    }
+    return Position.OTHER;
+  }
+
+  /** The departure of the first transit leg after an access leg. */
+  private static Instant firstTransitDeparture(Leg access, List<Leg> legs) {
+    for (int j = legs.indexOf(access) + 1; j < legs.size(); j++) {
+      if (legs.get(j).isTransitLeg()) {
+        return legs.get(j).getStartTime().toInstant();
+      }
+    }
+    throw new IllegalStateException("an access leg without a transit leg after it");
+  }
+
+  private int accessBufferSeconds() {
+    var extData = request.demandResponsiveExtData();
+    return extData != null ? extData.accessBufferSeconds() : 0;
+  }
+
+  private int egressBufferSeconds() {
+    var extData = request.demandResponsiveExtData();
+    return extData != null ? extData.egressBufferSeconds() : 0;
+  }
+
+  private static long seconds(@Nullable Long value) {
+    return value == null ? 0L : value;
   }
 
   private static void flagForDeletion(Itinerary i) {
@@ -345,36 +598,6 @@ public class DecorateWithDRT implements ItineraryListFilter {
         "This itinerary is marked as deleted by the " + NO_DRT_AVAILABLE + " filter."
       )
     );
-  }
-
-  /**
-   * Adjusts the itinerary's generalized cost to reflect the real DRT egress reported by the DRT
-   * provider, replacing the stale A* street-routing cost for each decorated egress leg.
-   *
-   * @param originalLegs the legs before DRT decoration (used to identify egress legs and old cost)
-   * @param fixedLegs    the legs after DRT decoration and temporal overlap fixing
-   */
-  private void updateEgressGeneralizedCost(
-    Itinerary itinerary,
-    List<Leg> originalLegs,
-    List<Leg> fixedLegs
-  ) {
-    if (itinerary.getGeneralizedCost() == Itinerary.UNKNOWN) {
-      return;
-    }
-    int costDelta = 0;
-    for (int idx = 0; idx < originalLegs.size(); idx++) {
-      Leg original = originalLegs.get(idx);
-      Leg fixed = fixedLegs.get(idx);
-      if (fixed instanceof DRTLeg drtLeg && isEgressLeg(original, originalLegs)) {
-        int oldCost = original.getGeneralizedCost();
-        int newCost = drtLeg.getGeneralizedCost();
-        costDelta += newCost - oldCost;
-      }
-    }
-    if (costDelta != 0) {
-      itinerary.setGeneralizedCost(itinerary.getGeneralizedCost() + costDelta);
-    }
   }
 
   /**
@@ -408,73 +631,5 @@ public class DecorateWithDRT implements ItineraryListFilter {
       previousEnd = leg.getEndTime();
     }
     return result;
-  }
-
-  private boolean isEgressLeg(Leg leg, List<Leg> allLegs) {
-    int legIndex = allLegs.indexOf(leg);
-    for (int j = 0; j < legIndex; j++) {
-      if (allLegs.get(j).isTransitLeg()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Tolerance for the temporal feasibility check. The Shotl API often rounds
-   * {@code user_expected_pickup_time} down to the nearest minute, so the returned pickup
-   * time can be up to 60 seconds before the {@code desired_pickup_time} we sent.
-   * Additionally, per-request cache rounding (5-minute intervals) means a cached response
-   * may have been computed for a slightly earlier desired time. A 2-minute tolerance
-   * accommodates both effects without being so large that truly infeasible itineraries
-   * slip through.
-   */
-  private static final Duration EGRESS_TEMPORAL_TOLERANCE = Duration.ofMinutes(2);
-
-  /**
-   * Checks whether the DRT estimate makes this itinerary temporally infeasible.
-   * <p>
-   * For access legs: the DRT must drop off the passenger before the first transit leg departs.
-   * For egress legs: the DRT must pick up the passenger after the last transit leg arrives,
-   * with a tolerance to account for Shotl's time rounding to whole minutes and per-request
-   * cache key rounding.
-   */
-  private boolean isTemporallyInfeasible(
-    Leg carLeg,
-    List<Leg> allLegs,
-    ShotlArrivalEstimateResponse drtResponse,
-    boolean isEgress
-  ) {
-    if (isEgress) {
-      // The passenger arrives at the car pickup point at carLeg.getStartTime(),
-      // which already includes the walk time from the last transit stop.
-      // The DRT must not expect to pick up too far before the passenger is physically there.
-      // We allow a tolerance because Shotl rounds pickup times to whole minutes and
-      // the per-request cache may return a response computed for a slightly earlier time.
-      var passengerAtPickup = carLeg.getStartTime().toInstant();
-      var drtPickup = Instant.ofEpochSecond(drtResponse.user_expected_pickup_time());
-      if (drtPickup.plus(EGRESS_TEMPORAL_TOLERANCE).isBefore(passengerAtPickup)) {
-        LOG.warn(
-          "Egress DRT temporally infeasible — flagging itinerary for deletion | " +
-          "DRT expectedPickup={} is more than {}s before passenger arrives at pickup point={} | " +
-          "egressLeg: ({},{}) → ({},{}) | " +
-          "DRT expectedDropoff={}",
-          formatInstant(drtPickup),
-          EGRESS_TEMPORAL_TOLERANCE.toSeconds(),
-          formatInstant(passengerAtPickup),
-          carLeg.getFrom().coordinate.latitude(),
-          carLeg.getFrom().coordinate.longitude(),
-          carLeg.getTo().coordinate.latitude(),
-          carLeg.getTo().coordinate.longitude(),
-          formatInstant(Instant.ofEpochSecond(drtResponse.user_expected_dropoff_time()))
-        );
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static String formatInstant(Instant instant) {
-    return DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(instant.atOffset(ZoneOffset.UTC));
   }
 }

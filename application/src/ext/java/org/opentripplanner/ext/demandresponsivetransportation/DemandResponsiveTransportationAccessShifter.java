@@ -6,19 +6,25 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import javax.annotation.Nullable;
 import org.opentripplanner.ext.demandresponsivetransportation.service.shotl.ShotlArrivalEstimateResponse;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
 import org.opentripplanner.routing.algorithm.raptoradapter.transit.RoutingAccessEgress;
 import org.opentripplanner.routing.api.request.RouteRequest;
 import org.opentripplanner.routing.api.request.StreetMode;
-import org.opentripplanner.street.search.state.CarPickupState;
 import org.opentripplanner.transit.model.framework.Result;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Utility method to shift the start of the journey and adjust access/egress duration based on
- * actual DRT travel times from the service API.
+ * Replaces the car duration and cost of each DRT access with the provider's estimate, before
+ * Raptor, so Raptor chooses among the stations the provider can serve. Leave-at asks each station
+ * by pickup at the requested time. Arrive-by asks each station by its latest drop-off, the
+ * requested arrival time (a safe upper bound: every train Raptor can choose departs before it),
+ * and drops a station whose answer drops off later than that. The access keeps no departure
+ * shift: its duration already runs from the door (walk, wait, ride, walk, margin; see
+ * {@link DemandResponsiveTransportationAccessAdapter}). The decoration after Raptor times each
+ * chosen access to its own train ({@link DecorateWithDRT}).
  */
 public class DemandResponsiveTransportationAccessShifter {
 
@@ -48,19 +54,24 @@ public class DemandResponsiveTransportationAccessShifter {
       return results;
     }
 
-    if (!shouldShift(request, Instant.now())) {
+    if (!shouldShift(request)) {
       return results;
     }
 
+    // Asked from the origin to the transit stop itself, so the provider's walking seconds cover
+    // the whole walk (the final legs).
     var fromCoordinate = new WgsCoordinate(request.from().getCoordinate());
-    // The final legs ask from the origin to the transit stop itself, so the provider's walking
-    // seconds cover the whole walk; older callers ask to the car drop-off vertex.
-    boolean finalLegs =
-      request.demandResponsiveExtData() != null && request.demandResponsiveExtData().finalLegs();
-    Instant desiredPickupTime = request.dateTime();
+    // Leave-at: by pickup at the requested time. Arrive-by: by drop-off at the requested time.
+    Instant desiredPickupTime = request.arriveBy() ? null : request.dateTime();
+    Instant latestDropoffTime = request.arriveBy() ? request.dateTime() : null;
 
-    // Phase 1: Identify car accesses and collect unique (from, to, pickupTime) keys
-    record ShiftKey(WgsCoordinate from, WgsCoordinate to, Instant pickupTime) {}
+    // Phase 1: Identify car accesses and collect unique (from, to, time) keys
+    record ShiftKey(
+      WgsCoordinate from,
+      WgsCoordinate to,
+      @Nullable Instant pickupTime,
+      @Nullable Instant dropoffTime
+    ) {}
     record AccessEntry(RoutingAccessEgress ae, ShiftKey key) {}
     var carAccesses = new ArrayList<AccessEntry>();
     var shifted = new ArrayList<RoutingAccessEgress>();
@@ -71,8 +82,8 @@ public class DemandResponsiveTransportationAccessShifter {
         shifted.add(ae);
         continue;
       }
-      var stopCoord = finalLegs ? stopCoordinate(ae) : stopCoordinateFromAccessEgress(ae, true);
-      var key = new ShiftKey(fromCoordinate, stopCoord, desiredPickupTime);
+      var stopCoord = stopCoordinate(ae);
+      var key = new ShiftKey(fromCoordinate, stopCoord, desiredPickupTime, latestDropoffTime);
       carAccesses.add(new AccessEntry(ae, key));
       uniqueKeys.putIfAbsent(key, key);
     }
@@ -82,7 +93,8 @@ public class DemandResponsiveTransportationAccessShifter {
     }
 
     LOG.info(
-      "[DRT] ACCESS shifting | totalCarAccesses={} | uniqueEstimates={}",
+      "[DRT] ACCESS shifting | {} | totalCarAccesses={} | uniqueEstimates={}",
+      request.arriveBy() ? "by latest drop-off " + latestDropoffTime : "by pickup",
       carAccesses.size(),
       uniqueKeys.size()
     );
@@ -94,7 +106,7 @@ public class DemandResponsiveTransportationAccessShifter {
     if (ext != null) {
       var items = keys
         .stream()
-        .map(key -> new DrtEstimateItem(key.from(), key.to(), key.pickupTime()))
+        .map(key -> new DrtEstimateItem(key.from(), key.to(), key.pickupTime(), key.dropoffTime()))
         .toList();
       var responses = services
         .get(0)
@@ -116,8 +128,8 @@ public class DemandResponsiveTransportationAccessShifter {
       for (int i = 0; i < keys.size(); i++) {
         var key = keys.get(i);
         var response = i < responses.size() ? responses.get(i) : null;
-        var result = shiftFrom(key.pickupTime(), response, key.from(), key.to());
-        if (result.isFailure()) {
+        var result = shiftFrom(key.pickupTime(), key.dropoffTime(), response, key.from(), key.to());
+        if (result.isFailure() && result.failureValue() != Error.DROPOFF_LATER_THAN_ASKED) {
           LOG.error(
             "Could not fetch DRT estimate from ({},{}) to ({},{}): {}",
             key.from().latitude(),
@@ -136,6 +148,9 @@ public class DemandResponsiveTransportationAccessShifter {
     int accessBufferSeconds = request.demandResponsiveExtData() != null
       ? request.demandResponsiveExtData().accessBufferSeconds()
       : 0;
+    // Raptor adds the transfer slack after an access with a ride; the adapter takes it off its
+    // duration so the connection needs only the drop-off, the walk and the margin (F18).
+    int transferSlackSeconds = (int) preferences.transfer().slack().toSeconds();
     for (var access : carAccesses) {
       var result = shiftResults.get(access.key());
       if (result != null && result.isSuccess()) {
@@ -149,6 +164,8 @@ public class DemandResponsiveTransportationAccessShifter {
             shift.walkFromDropoffSeconds(),
             shift.waitingSeconds(),
             accessBufferSeconds,
+            transferSlackSeconds,
+            preferences.transfer().waitReluctance(),
             preferences.walk().reluctance(),
             preferences.car().reluctance(),
             shift.shotlResponse()
@@ -166,82 +183,21 @@ public class DemandResponsiveTransportationAccessShifter {
     return new WgsCoordinate(vertex.getLat(), vertex.getLon());
   }
 
-  private static WgsCoordinate stopCoordinateFromAccessEgress(
-    RoutingAccessEgress ae,
-    boolean isAccess
-  ) {
-    var state = ae.getLastState();
-    if (isAccess) {
-      // For access: walk backward from TransitStopVertex through the WALK_FROM_DROP_OFF
-      // states to find the car drop-off vertex (last IN_CAR state). This matches
-      // the coordinate the leg decorator uses as the car leg's "to" place, which is
-      // determined by the CarPickupState split in GraphPathToItineraryMapper.sliceStates.
-      while (state.getBackState() != null && state.getCarPickupState() != CarPickupState.IN_CAR) {
-        state = state.getBackState();
-      }
-    } else {
-      // For egress (reversed chain with proper CarPickupState after State.reverse() fix):
-      // DestinationVertex(WALK_FROM_DROP_OFF) -> ... -> IN_CAR -> ... -> WALK_TO_PICKUP -> ... -> TransitStopVertex
-      // Walk backward from DestinationVertex through WALK_FROM_DROP_OFF and IN_CAR states
-      // to find the car pickup boundary (first WALK_TO_PICKUP). This matches the coordinate
-      // the leg decorator uses as the car leg's "from" place.
-      while (
-        state.getBackState() != null && state.getCarPickupState() != CarPickupState.WALK_TO_PICKUP
-      ) {
-        state = state.getBackState();
-      }
-    }
-    var vertex = state.getVertex();
-    return new WgsCoordinate(vertex.getLat(), vertex.getLon());
-  }
-
-  private static boolean shouldShift(RouteRequest req, Instant now) {
+  private static boolean shouldShift(RouteRequest req) {
     return (
-      (req.journey().modes().accessMode == StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION ||
-        req.journey().modes().egressMode == StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION) &&
-      !req.arriveBy()
+      req.journey().modes().accessMode == StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION ||
+      req.journey().modes().egressMode == StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION
     );
   }
 
-  private static Result<DrtShiftResult, Error> shiftTime(
-    RouteRequest req,
-    List<DemandResponsiveTransportationService> services,
-    Instant now,
-    WgsCoordinate fromCoordinate,
-    WgsCoordinate toCoordinate,
-    boolean isAccess
-  ) {
-    if (req.demandResponsiveExtData() == null) {
-      return Result.failure(Error.NO_ARRIVAL_FOR_LOCATION);
-    }
-
-    var service = services.get(0);
-
-    Instant desiredPickupTime = req.dateTime();
-
-    var drtEstimationResponse = service.arrivalTimes(
-      req.demandResponsiveExtData().paxAppId(),
-      req.demandResponsiveExtData().areaId(),
-      req.demandResponsiveExtData().userId(),
-      req.demandResponsiveExtData().rideType(),
-      fromCoordinate,
-      toCoordinate,
-      req.demandResponsiveExtData().passengers().regular(),
-      req.demandResponsiveExtData().passengers().wheelchair(),
-      desiredPickupTime,
-      isAccess ? DrtRequestContext.ACCESS_SHIFTING : DrtRequestContext.EGRESS_SHIFTING,
-      req.demandResponsiveExtData().passengerFareType(),
-      true,
-      req.demandResponsiveExtData().acceptLanguage(),
-      req.demandResponsiveExtData().requestId(),
-      req.demandResponsiveExtData().areaTimezone()
-    );
-    return shiftFrom(desiredPickupTime, drtEstimationResponse, fromCoordinate, toCoordinate);
-  }
-
-  /** The time shift an estimate gives a DRT access leg; a failure when there is none. */
+  /**
+   * The time shift an estimate gives a DRT access leg; a failure when there is none, or when it
+   * drops off later than the latest drop-off asked (arrive-by). Asked by its latest drop-off, the
+   * access has no wait: the passenger leaves in time for the pickup.
+   */
   private static Result<DrtShiftResult, Error> shiftFrom(
-    Instant desiredPickupTime,
+    @Nullable Instant desiredPickupTime,
+    @Nullable Instant latestDropoffTime,
     ShotlArrivalEstimateResponse drtEstimationResponse,
     WgsCoordinate fromCoordinate,
     WgsCoordinate toCoordinate
@@ -250,9 +206,12 @@ public class DemandResponsiveTransportationAccessShifter {
       return Result.failure(Error.NO_ARRIVAL_FOR_LOCATION);
     }
 
-    if (drtEstimationResponse.user_expected_dropoff_time() == null) {
+    if (
+      drtEstimationResponse.user_expected_dropoff_time() == null ||
+      drtEstimationResponse.user_expected_pickup_time() == null
+    ) {
       LOG.warn(
-        "DRT response missing dropoff time from ({},{}) to ({},{})",
+        "DRT response missing pickup or dropoff time from ({},{}) to ({},{})",
         fromCoordinate.latitude(),
         fromCoordinate.longitude(),
         toCoordinate.latitude(),
@@ -268,7 +227,22 @@ public class DemandResponsiveTransportationAccessShifter {
       drtEstimationResponse.user_expected_dropoff_time()
     );
 
-    Duration pickupDelay = Duration.between(desiredPickupTime, userExpectedPickupTime);
+    if (latestDropoffTime != null && userExpectedDropoffTime.isAfter(latestDropoffTime)) {
+      LOG.info(
+        "[DRT] ACCESS dropped | from=({},{}) → ({},{}) | latestDropoff={} | expectedDropoff={} | dropoff later than asked",
+        fromCoordinate.latitude(),
+        fromCoordinate.longitude(),
+        toCoordinate.latitude(),
+        toCoordinate.longitude(),
+        latestDropoffTime,
+        userExpectedDropoffTime
+      );
+      return Result.failure(Error.DROPOFF_LATER_THAN_ASKED);
+    }
+
+    Duration pickupDelay = desiredPickupTime == null
+      ? Duration.ZERO
+      : Duration.between(desiredPickupTime, userExpectedPickupTime);
     if (pickupDelay.isNegative()) {
       pickupDelay = Duration.ZERO;
     }
@@ -301,15 +275,18 @@ public class DemandResponsiveTransportationAccessShifter {
       ? drtEstimationResponse.dropoff_walking_seconds()
       : 0L;
 
-    long waitingSeconds = Math.max(0, pickupDelay.toSeconds() - walkToPickupSeconds);
+    long waitingSeconds = desiredPickupTime == null
+      ? 0L
+      : Math.max(0, pickupDelay.toSeconds() - walkToPickupSeconds);
 
     LOG.info(
-      "[DRT] ACCESS shift | from=({},{}) → ({},{}) | requested={} | expectedPickup={} | expectedDropoff={} | pickupDelay={}s | waitingSeconds={}s | drtDuration={}s | walkToPickup={}s | walkFromDropoff={}s",
+      "[DRT] ACCESS shift | from=({},{}) → ({},{}) | requestedPickup={} | latestDropoff={} | expectedPickup={} | expectedDropoff={} | pickupDelay={}s | waitingSeconds={}s | drtDuration={}s | walkToPickup={}s | walkFromDropoff={}s",
       fromCoordinate.latitude(),
       fromCoordinate.longitude(),
       toCoordinate.latitude(),
       toCoordinate.longitude(),
       desiredPickupTime,
+      latestDropoffTime,
       userExpectedPickupTime,
       userExpectedDropoffTime,
       pickupDelay.toSeconds(),
@@ -331,30 +308,6 @@ public class DemandResponsiveTransportationAccessShifter {
     );
   }
 
-  /**
-   * When you start a DRT search, you cannot assume to leave right away but have to take into
-   * account both the pickup delay and the actual DRT travel duration to each transit stop.
-   */
-  protected static Result<DrtShiftResult, Error> arrivalDelay(
-    RouteRequest req,
-    List<DemandResponsiveTransportationService> services,
-    Instant now,
-    WgsCoordinate stopCoordinate
-  ) {
-    if (shouldShift(req, now)) {
-      return shiftTime(
-        req,
-        services,
-        now,
-        new WgsCoordinate(req.from().getCoordinate()),
-        stopCoordinate,
-        true
-      );
-    } else {
-      return Result.success(new DrtShiftResult(Duration.ZERO, Duration.ZERO, 0L, 0L, 0L, null));
-    }
-  }
-
   record DrtShiftResult(
     Duration pickupDelay,
     Duration drtTravelDuration,
@@ -366,6 +319,7 @@ public class DemandResponsiveTransportationAccessShifter {
 
   enum Error {
     NO_ARRIVAL_FOR_LOCATION,
+    DROPOFF_LATER_THAN_ASKED,
     TECHNICAL_ERROR,
   }
 }

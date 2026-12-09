@@ -32,7 +32,7 @@ import org.opentripplanner.street.search.TraverseMode;
  * after an egress the passenger must reach the pickup place {@code egressBufferSeconds} before
  * the vehicle (the buffers are the request's margins, default 0).
  */
-final class DrtFinalLegs {
+public final class DrtFinalLegs {
 
   private DrtFinalLegs() {}
 
@@ -149,6 +149,34 @@ final class DrtFinalLegs {
       previousEnd = leg.getEndTime();
     }
     return Optional.of(out);
+  }
+
+  /**
+   * The cost of the street walks right before and after the car or DRT leg at {@code index}. The
+   * final legs replace them by the provider's walks, which the DRT leg's cost already counts, so
+   * a cost that takes the DRT leg's cost takes these off: each walk is counted once.
+   */
+  public static int replacedWalkCost(List<Leg> legs, int index) {
+    int cost = 0;
+    if (index > 0 && isStreetWalk(legs.get(index - 1))) {
+      cost += legs.get(index - 1).getGeneralizedCost();
+    }
+    if (index + 1 < legs.size() && isStreetWalk(legs.get(index + 1))) {
+      cost += legs.get(index + 1).getGeneralizedCost();
+    }
+    return cost;
+  }
+
+  /**
+   * When the passenger sets off towards the car or DRT leg at {@code index}: the start of the
+   * street walk right before it, which the final legs replace by the provider's walk, else the
+   * leg's own start.
+   */
+  public static ZonedDateTime setOffTime(List<Leg> legs, int index) {
+    if (index > 0 && isStreetWalk(legs.get(index - 1))) {
+      return legs.get(index - 1).getStartTime();
+    }
+    return legs.get(index).getStartTime();
   }
 
   private static boolean isStreetWalk(Leg leg) {

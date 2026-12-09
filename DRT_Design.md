@@ -9,7 +9,7 @@ This OpenTripPlanner fork extends the standard routing engine with a **Demand Re
 1. [High-Level Architecture](#1-high-level-architecture)
 2. [GraphQL Request Format](#2-graphql-request-format)
 3. [Phase 1: Street Routing (A*)](#3-phase-1-street-routing-a)
-4. [Phase 2: Access Shifting (Pre-Raptor)](#4-phase-2-access-shifting-pre-raptor)
+4. [Phase 2: Access Estimate (Pre-Raptor)](#4-phase-2-access-estimate-pre-raptor)
 5. [Phase 3: Raptor Transit Routing](#5-phase-3-raptor-transit-routing)
 6. [Phase 4: Itinerary Decoration (Post-Raptor)](#6-phase-4-itinerary-decoration-post-raptor)
 7. [Phase 5: Direct DRT (Door-to-Door)](#7-phase-5-direct-drt-door-to-door)
@@ -46,30 +46,35 @@ GraphQL Request (with drt: DRTInput, modes: DRT)
         |
         v
 +---------------------------+
-| Phase 2: Access Shifting  |   Calls Shotl API for ACCESS legs
-| (Pre-Raptor)              |   Shifts departure times by pickup delay
+| Phase 2: Access Estimate  |   Calls Shotl API for ACCESS legs (leave-at: by
+|                           |   pickup; arrive-by: by drop-off, late = dropped)
+| (Pre-Raptor)              |   Access duration = walk + wait + ride + walk
+|                           |   + margin - transfer slack (no departure shift)
 +---------------------------+
         |
         v
 +---------------------------+
 | Phase 3: Raptor Transit   |   Multi-criteria transit search
-| Routing (McRAPTOR)        |   Uses shifted access times + DRT costs
+| Routing (McRAPTOR)        |   Uses the estimated access durations + DRT costs
 +---------------------------+
         |
         v
 +---------------------------+
-| Phase 4: Decoration       |   Calls Shotl API for EGRESS legs
-| (Post-Raptor filter)      |   Replaces car legs with DRTLeg
+| Phase 4: Decoration       |   One batch: each ACCESS re-timed to its own first
+| (Post-Raptor filter)      |   train (by latest drop-off), each EGRESS estimated;
+|                           |   walk/DRT/walk legs; a missed connection, a late
+|                           |   drop-off or a late arrive-by end removes it
 +---------------------------+
         |
         v
 +---------------------------+
 | Filter Chain              |   Cost-based filtering, Pareto, sorting
-| (Standard OTP filters)    |   minTransitDuration, walk comparison
+| (Standard OTP filters)    |   minTransitDuration (3 min), walk comparison
 +---------------------------+
         |
         v
-GraphQL Response (with drtEstimate on legs)
+GraphQL Response (with drtEstimate on legs, and routingErrors: DRT_ESTIMATE_FAILED
+when the provider failed the request)
 ```
 
 For **direct DRT** (Phase 5: door-to-door without transit), the flow is simpler:
@@ -108,6 +113,17 @@ query {
         { type: "REGULAR", count: 1 }
       ]
       egressReluctance: 1.0     # Cost multiplier for DRT egress (default 1.0)
+      accessBufferSeconds: 60   # Shotl -> transit margin (default 0)
+      accessEgress: {           # optional per-request reach limits, capped by the server's
+        maxWalkDuration: "PT10M"
+        maxDrtDuration: "PT30M"
+        maxDrtStopCount: 200
+      }
+    }
+    itineraryFilter: {          # optional; absent keeps router-config / OTP defaults
+      minTransitDuration: "PT3M"                                  # 0 = off
+      transitCostLimit: { constant: "PT15M", factor: 1.5, intervalRelaxFactor: 0.4 }
+      transitVsDirectCostLimit: { constant: "PT1M", factor: 1.3 }
     }
   ) {
     edges {
@@ -142,17 +158,48 @@ query {
 | `userId` | String | Not enforced | - | User identifier for Shotl |
 | `paxAppId` | String | Not enforced | - | Passenger app ID (sent as HTTP header) |
 | `rideType` | String | Not enforced | - | Ride type (e.g., "ON_DEMAND") |
-| `passengers` | Object | No | 1 regular, 0 wheelchair | Passenger counts |
+| `passengers` | Object | **Yes** (`regular: Int!`, `wheelchair: Int!`) | none | Passenger counts. A `drt` input without it, or without either count, is a GraphQL validation error (both APIs); no count is defaulted |
 | `passengerFareType` | List | No | null | Fare type breakdown for pricing |
 | `egressReluctance` | Float | No | 1.0 | Multiplier to inflate CAR egress cost before Raptor |
 | `requestId` | String | No | null | Caller's request id (1..128 of `[A-Za-z0-9._:-]`, else ignored), sent as `X-Request-Id` on every rides and areas call |
 | `areaTimezone` | String | No | null | IANA zone of the area (`Europe/Madrid`; a region id of at most 64 of `[A-Za-z0-9/_+-]` that `ZoneId.of` knows, offsets and unknown zones ignored), sent as `X-Area-Timezone: <areaId>=<zone>` on every rides and areas call |
-| `accessBufferSeconds` | Int | No | 0 | Seconds added after the DRT dropoff at a transit stop before boarding (access legs) |
+| `accessBufferSeconds` | Int | No | 0 | The Shotl -> transit margin, the only one: an access connection holds when drop-off + walk to the platform + margin <= departure (no hidden RAPTOR slack, §4) |
 | `egressBufferSeconds` | Int | No | 0 | Seconds added after the transit arrival before the requested DRT pickup (egress legs) |
+| `accessEgress` | `DRTAccessEgressInput` | No | server config | Per-request reach limits, below |
+| `finalLegs` | Boolean | No | - | **Deprecated, ignored.** Final legs (§6) are always built; accepted so older callers are not refused |
+
+`DRTAccessEgressInput` (spec intermodal-fixes §4.10), mapped by `DrtAccessEgressMapper` in both
+GTFS queries (`planConnection`, `plan`) and Transmodel:
+
+| Field | Type | Maps onto | Allowed |
+|-------|------|-----------|---------|
+| `maxWalkDuration` | Duration | `accessEgress.maxDuration` for `WALK` (also the walk-only access/egress of a DRT search) | 0 .. the server's limit for `WALK` |
+| `maxDrtDuration` | Duration | `accessEgress.maxDuration` for `DEMAND_RESPONSIVE_TRANSPORTATION` | 0 .. the server's limit for DRT |
+| `maxDrtStopCount` | Int | `accessEgress.maxStopCount` for `DEMAND_RESPONSIVE_TRANSPORTATION` | 1 .. the server's limit for DRT |
+
+**The cap.** OTP's own rule for per-request access/egress limits applies (as for Transmodel's
+`maxAccessEgressDurationForMode`): a request can lower the server's limit, never raise it. The
+server's limit is `routingDefaults.accessEgress.maxDurationForMode` / `maxStopCountForMode` for the
+mode, else `maxDuration` / `maxStopCount`, else OTP's defaults (45 min, 500 stops). A value above
+it, a negative duration or a stop count below 1 is **rejected** with an error (not clamped). The
+limits per environment are in §16.
 
 The schema declares every field optional and `RouteRequestMapper.setDrtInput()` does not validate
-them: `areaId`, `userId`, `paxAppId` and `rideType` are passed to the Shotl API as given. The
-Transmodel `DRTInput` has no `passengerFareType`, `accessBufferSeconds` or `egressBufferSeconds`.
+the identifiers: `areaId`, `userId`, `paxAppId` and `rideType` are passed to the Shotl API as given.
+The Transmodel `DRTInput` has no `passengerFareType`, `accessBufferSeconds`, `egressBufferSeconds`
+or `finalLegs`; it has `accessEgress`.
+
+### Itinerary filter inputs (`planConnection.itineraryFilter`)
+
+Optional, and absent keeps router-config or OTP's default (spec intermodal-fixes §5.1):
+
+| Field | Type | Maps onto |
+|-------|------|-----------|
+| `minTransitDuration` | Duration | `itineraryFilters.minTransitDuration`; `0` turns the filter off (§12) |
+| `transitCostLimit` | `PlanCostLimitInput` | `transitGeneralizedCostLimit` (`constant + factor * x`, and `intervalRelaxFactor`, absent keeps the configured one) |
+| `transitVsDirectCostLimit` | `PlanCostLimitInput` | `removeTransitWithHigherCostThanBestOnStreetOnly` (off by default in OTP); `intervalRelaxFactor` is not used |
+
+`PlanCostLimitInput { constant: Duration!, factor: Float!, intervalRelaxFactor: Float }`.
 
 ### Mode Combinations
 
@@ -311,13 +358,13 @@ Diagnostics:
 
 ---
 
-## 4. Phase 2: Access Shifting (Pre-Raptor)
+## 4. Phase 2: Access Estimate (Pre-Raptor)
 
-### Why Shifting Is Needed
+### Why an Estimate Is Needed
 
-The A* router assumes the car trip starts instantly. In reality, the DRT vehicle needs time to arrive. Access shifting calls the Shotl API and adjusts departure times so Raptor searches for transit connections that depart **after** the DRT vehicle actually drops off the passenger.
+The A* router assumes the car trip starts instantly. In reality, the DRT vehicle needs time to arrive. Before RAPTOR, the access shifter asks the Shotl API for each DRT access (one batch) at the requested time, so RAPTOR boards only trains the passenger can reach and sees the real DRT cost.
 
-### The Shifting Process
+### The Estimate (spec intermodal-fixes F1, F18)
 
 ```
 1. User requests departure at 10:00
@@ -328,30 +375,48 @@ The A* router assumes the car trip starts instantly. In reality, the DRT vehicle
    "Expected pickup: 10:12, expected dropoff: 10:20,
     walk to pickup: 90s, walk from dropoff: 30s,
     ride duration: 480s"
-5. Pickup delay = 10:12 - 10:00 = 12 minutes
-6. New access is created with:
-   - Duration: 90s + 480s + 30s = 600s (10 min)
-   - Departure shifted by: 12 minutes
-   - Raptor will search for transit departing AFTER 10:22
-     (10:00 + 12min delay + 10min travel)
+5. Wait at the pickup point = 10:12 - (10:00 + 90s) = 10.5 min
+6. Door to platform = 90s walk + 630s wait + 480s ride + 30s walk + margin (accessBufferSeconds)
+7. The access starts at the requested time (no departure shift) and its duration is
+   door-to-platform minus the transfer slack (never below 0)
+8. Raptor boards trains departing from 10:21 + margin
 ```
+
+The pickup delay is counted **once**, inside the duration (the wait). Before this change it was
+counted twice: as a departure shift and again as the wait inside the duration (F1).
+
+**Transfer slack compensation (F18).** RAPTOR counts a flex/DRT access as one ride, so it adds
+`transfer.slack` (2 min by default) to the board slack of the first train. The adapter subtracts
+the request's transfer slack from its duration, so RAPTOR adds back exactly what was taken: a
+connection holds when drop-off + walk + `accessBufferSeconds` <= departure, and nothing else.
+The DRT access still counts as a ride for `maxTransfers` and the transfer count, as upstream
+flex does. RAPTOR costs the time from the access arrival to the boarding as wait
+(`transfer.waitReluctance`); the seconds taken off the duration fall in that time, so the adapter
+takes them off its cost too (`raptorCost`): the path's cost is the real one, with no slack counted
+twice. `DemandResponsiveTransportationAccessAdapterTest` pins this against RAPTOR's
+`SlackProviderAdapter`.
 
 ### What the Access Adapter Stores
 
 `DemandResponsiveTransportationAccessAdapter` wraps the original access with:
 
-- `arrival` (Duration): the pickup delay to shift departure
+- `pickupDelay` (Duration): the pickup delay, for logging only
 - `drtDurationSeconds`: actual ride time from Shotl
 - `walkToPickupSeconds`: walking to the vehicle pickup point
 - `walkFromDropoffSeconds`: walking from the vehicle dropoff to the transit stop
 - `waitingSeconds`: `max(0, pickup delay - walkToPickupSeconds)`, the wait at the pickup point
 - `accessBufferSeconds`: the request's `drt.accessBufferSeconds`
+- `transferSlackSeconds`: the request's transfer slack, subtracted from the RAPTOR duration
+- `doorToPlatformSeconds()`: walk + wait + ride + walk + margin, before the slack compensation
 - `shotlResponse`: the full Shotl API response (reused later in decoration)
-- Recomputed generalized cost using proper reluctances
+- `transferWaitReluctance`: the request's transfer wait reluctance
+- Generalized cost from the real parts, minus the compensated seconds at the transfer wait reluctance (RAPTOR adds them back as wait)
 
 ### Arrive-By Mode
 
-Access shifting is **skipped** for "arrive by" searches (`request.arriveBy() == true`). In this mode, the user specifies a desired arrival time, so the DRT pickup delay cannot be pre-computed for access legs. Egress decoration still runs in all modes.
+In "arrive by" searches (`request.arriveBy() == true`) each station is asked by its **latest drop-off**, the requested arrival time (`desired_dropoff_time`, one batch). That is a safe upper bound: every train RAPTOR can choose departs before it. A station the provider answers with a later drop-off, or refuses, is dropped, so RAPTOR chooses only among stations the provider can serve. A station it serves gets walk to the pickup + ride + walk to the platform + `accessBufferSeconds` as its duration, with no wait (the passenger leaves in time for the pickup). The decoration (§6) then asks each chosen access again by its own train's latest drop-off. Egress decoration runs in all modes.
+
+Before this (verification of 2026-12-07, bug 1) arrive-by skipped the estimate and RAPTOR chose stations on the car street time alone. When the provider could not serve the station fastest by car in time, the decoration removed every DRT itinerary and the stations it could serve had never been candidates: Vallvidrera · Biblioteca → Plaça de Catalunya, arrive by 08:09, gave 32 itineraries via Vall d'Hebron, all removed, and a walk.
 
 ---
 
@@ -399,62 +464,77 @@ Example with egressReluctance = 1.5:
 
 ### DecorateWithDRT Filter
 
-After Raptor produces itineraries, the `DecorateWithDRT` filter runs as the **first filter** in the chain (before any cost-based filters). This is critical because it replaces stale A* car costs with real DRT data, and all subsequent filters must see accurate costs.
+After Raptor produces itineraries, the `DecorateWithDRT` filter runs as the **first filter** in the chain (before any cost-based filters). It replaces stale A* car times and costs with real DRT data, so every later filter sees the real itinerary.
 
 ### What It Does
 
-The filter works in three steps (`decorateWithDeduplication()`):
+The filter works in three steps:
 
-1. **Collect** one request per distinct (from, to, pickup time) over the car-mode `StreetLeg`s of all itineraries that are not flagged for deletion. Legs that are already a `DRTLeg` are skipped (access legs are DRTLegs from the mapping phase). The pickup time is:
-   - For egress legs (a transit leg comes earlier in the itinerary): `leg.getStartTime()` plus `egressBufferSeconds`
-   - For other legs: `request.dateTime()` (the requested departure)
-2. **Fetch** the distinct estimates from the Shotl API concurrently on `DrtIoExecutor`.
-3. **Apply** the estimates to each itinerary, without further I/O (`decorateLegFromEstimates()`):
-   - **Flag for deletion** if no DRT estimate is available (Shotl returned null or error)
-   - **Check temporal feasibility** (egress only), and flag for deletion if it fails
-   - **Create DRTLeg** wrapping the original StreetLeg with Shotl data and recomputed cost
-   - Fix temporal overlaps (§11) and update the itinerary cost
+Itineraries with no DRT leg and no car leg (walk, transit with walk access) are returned as RAPTOR built them.
 
-### Temporal Feasibility Check (Egress)
+1. **Collect** one request per distinct key over the DRT legs of all itineraries not flagged for deletion:
+   - **Access** (the leg before the first transit leg, a car `StreetLeg` or a `DRTLeg` from the pre-RAPTOR estimate): asked by its **latest drop-off** = first transit departure − `accessBufferSeconds` − the walk from the drop-off to the platform, key `(origin, first transit stop, latest drop-off)`. Each itinerary's access is timed to **its own first train** (F2, F4), in leave-at and arrive-by.
+   - **Egress** (a car leg after the last transit leg): asked at `leg.getStartTime()` plus `egressBufferSeconds`, from the last transit stop to the destination.
+   - **Other** car legs: asked at `request.dateTime()`.
+2. **Fetch** every distinct estimate in **one batch** (`desired_dropoff_time` for access items, `desired_pickup_time` for the others, §8).
+3. **Apply** the estimates to each itinerary, without further I/O:
+   - **Access:** the re-timed estimate serves when its drop-off is not later than asked, its own walk to the platform plus the margin still makes the train (the walk in the ask was a guess), and, in leave-at, the passenger does not leave (pickup − walk to pickup) before the requested time. Otherwise the before-RAPTOR estimate (leave-at: pickup at the requested time; arrive-by: drop-off by the requested time) is kept if it still connects; else the itinerary is removed (`no-drt-available`).
+   - **Egress / other:** no estimate removes the itinerary.
+   - Fix temporal overlaps (§11), add the cost delta (new DRT cost − old car leg cost − the cost of the street walks next to it, which the final legs replace by the provider's walks, so each walk is counted once; for a before-RAPTOR access, whose walks were already the provider's: its old cost and wait before the pickup), then build the **final legs** (below).
+   - **Arrive-by:** an itinerary that ends after the requested time is removed with the tag `drt-arrives-late` (F3), before ranking and cropping.
 
-For egress legs, the itinerary is flagged for deletion when the DRT expected pickup time is more than 2 minutes (`EGRESS_TEMPORAL_TOLERANCE`) **before** the start of the car leg, which is when the passenger reaches the pickup point (after getting off transit + walking). The tolerance covers Shotl rounding pickup times to whole minutes and the rounding of the per-request cache key.
-
-```
-Example - FEASIBLE:
-  Transit arrives at station: 17:30
-  Walk to car pickup point: 2 min -> passenger at pickup: 17:32
-  DRT expected pickup: 17:35
-  17:35 + 2 min tolerance >= 17:32 -> OK
-
-Example - INFEASIBLE (flagged for deletion):
-  Transit arrives at station: 17:30
-  Walk to car pickup point: 2 min -> passenger at pickup: 17:32
-  DRT expected pickup: 17:28
-  17:28 + 2 min tolerance = 17:30 < 17:32 -> INFEASIBLE (DRT vehicle arrives before passenger)
-```
-
-### Egress Cost Update
-
-After decoration, the itinerary's total generalized cost is adjusted:
+**The walk to the platform** is not known before the estimate. It is the before-RAPTOR estimate's `dropoff_walking_seconds` for the same station, else the street walk between the car leg and the first transit leg. When the re-timed answer does not serve the itinerary, the before-RAPTOR estimate (leave-at: pickup at the requested time; arrive-by: drop-off by the requested time) is kept if it connects with the real times and, in arrive-by, still ends by the requested time; otherwise the itinerary is removed rather than offering a missed train.
 
 ```
-costDelta = newDRTCost - oldA*CarCost
-itinerary.generalizedCost += costDelta
+Example - arrive by 09:00, train at 08:41, margin 60 s, walk to the platform 120 s:
+  asked:  drop-off by 08:41 - 60 s - 120 s = 08:38
+  answer: pickup 08:15, drop-off 08:37 -> walk 08:37-08:39, margin, train 08:41 -> KEPT
+  answer: drop-off 08:39                -> later than asked -> REMOVED
 ```
 
-This ensures the itinerary's total cost accurately reflects the real DRT data for downstream filtering and sorting.
+```
+Example - leave at 07:30, the same DRT access and trains at 07:51, 08:01, 08:11:
+  three items in one batch, drop-off by 07:51 - margin - walk, 08:01 - ..., 08:11 - ...
+  -> three DRT rides, each timed to its train (before: three copies of the 07:30 ride and a wait)
+```
 
----
+### Accepted approximation (F4)
 
-### Final legs (`drt: { finalLegs: true }`)
+RAPTOR still ranks every departure with the access duration estimated at the requested time
+(leave-at), or by drop-off at the requested arrival (arrive-by): an itinerary whose re-timed ride is shorter or
+longer than that is ranked before the decoration with the requested-time duration. The decoration
+then fixes its times and cost, and OTP's filters work on the real ones. The time between the
+requested time and leaving for a later train is not counted as waiting (as for a later
+transit-only departure). OTP's `OutsideSearchWindowFilter` treats every itinerary the same way.
 
-A caller that sends `finalLegs` gets the itinerary it books, built from the provider's estimate (`DrtFinalLegs`, run at the end of `DecorateWithDRT`):
+### Final legs (always)
+
+Every itinerary gets the legs it books, built from the provider's estimate (`DrtFinalLegs`, at the end of `DecorateWithDRT`). `drt.finalLegs` is deprecated and ignored (spec intermodal-fixes §4.13):
 
 - estimates are asked from the passenger's point and the transit stop (access: origin → the stop it boards; egress: the stop it alights at → destination), so `pickup_walking_seconds` / `dropoff_walking_seconds` cover the whole walk;
 - every DRT leg becomes **walk → DRT → walk**: the DRT leg (still `CAR` with `drtEstimate`) runs from the scheduled pickup place to the scheduled dropoff place at the vehicle's times, with the provider's names; each walk keeps its real duration (left out only when zero) and replaces the street walks around the car leg;
-- connections are checked with the real times and no slack: an access must reach the stop `accessBufferSeconds` before it departs, an egress passenger must reach the pickup `egressBufferSeconds` before the vehicle; otherwise the itinerary is removed (the 2 min egress tolerance applies only without `finalLegs`).
+- connections are checked with the real times and no slack: an access must reach the stop `accessBufferSeconds` before it departs, an egress passenger must reach the pickup `egressBufferSeconds` before the vehicle; otherwise the itinerary is removed.
 
-Without `finalLegs` (older callers) nothing changes.
+The old leg shape and its 2 min egress tolerance (`isTemporallyInfeasible`) are gone.
+
+### Estimate failures (F7)
+
+Three outcomes are told apart:
+
+| Outcome | Example | Effect |
+|---------|---------|--------|
+| a leg refused | one item of a 200 batch with `success: false` (no vehicle at that time), or a 200 single answer with `success: false` | that leg has no DRT; no error |
+| the request refused | a 4xx (rides answers an unknown user with 404 `resource-not-found`), or a whole batch with `success: false` and a reason | routing error `DRT_ESTIMATE_FAILED`, description = rides' reason code |
+| technical | 5xx, timeout, connection, unreadable answer, a 4xx without a code | `DRT_ESTIMATE_FAILED`, description `technical` |
+
+`CachingDemandResponsiveTransportationService` throws `DrtEstimateFailedException` (with the
+answers a batch still got), `PerRequestDemandResponsiveTransportationService` records it (a
+refusal wins over a technical failure) and answers the legs null, and `RoutingWorker` adds the
+routing error after the filter chain. Itineraries that need no estimate (walk, transit with walk
+access) are still returned with the error. `RoutingError.description` carries the code; the
+legacy message of the code is `SYSTEM_ERROR`.
+
+---
 
 ## 7. Phase 5: Direct DRT (Door-to-Door)
 
@@ -464,11 +544,23 @@ When the direct mode is DRT (`modes.direct: [DRT]`), the router also produces do
 
 1. **Direct street router** runs A* with CAR mode from origin to destination
 2. **Before the filter chain**, `shiftDirectDrtItineraries()` processes each direct itinerary:
-   - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`
+   - For each car leg, calls the Shotl API with `DrtRequestContext.DIRECT_SHIFTING`, in both modes **from the itinerary's origin to its destination**, as the access re-timing asks (§6, F2). The provider's walks are then the whole walks the final legs show:
+     - **leave-at**: by pickup at the requested time. The passenger leaves in time for the pickup (pickup − walk) and no wait is charged: OTP charges no wait before a transit itinerary's first departure, and the access re-timing (F4) charges none either;
+     - **arrive-by**: by **latest drop-off** (`desired_dropoff_time`) = the requested arrival minus the walk from the drop-off to the destination. The walk comes from the same source as the access re-timing: the estimate's own walk, else OTP's street walk. No estimate exists before this ask, so it is OTP's street walk after the car leg. The passenger leaves in time for the pickup (no wait), and the legs before the ride move with it.
+   - An answer without a pickup or drop-off time is no answer: that direct itinerary is discarded (no times are invented) and the rest of the search goes on
    - Creates a DRTLeg with real times and computed generalized cost
-   - Calculates cost delta (new DRT cost - old A* cost) and updates itinerary cost
+   - Calculates cost delta (new DRT cost - the A* car leg and the street walks next to it, which the provider's walks replace) and updates itinerary cost
    - Fixes temporal overlaps in the timeline
 3. **Walk search** also runs to provide a walk-only baseline
+4. **The real-answer check (F3)** in `DecorateWithDRT` keeps or drops the arrive-by direct trip. The final legs (§6) take the walk from the provider, so the trip ends at drop-off + `dropoff_walking_seconds`. If that is after the requested time, the trip is removed with `drt-arrives-late`. This happens when the drop-off is later than asked, or when the provider's own walk is longer than OTP's street walk was. A trip that is offered arrives by the requested time.
+
+```
+Example (arrive-by 19:00, OTP: walk 1 min, car 18:40-18:58, walk 2 min):
+  asked: latest drop-off 18:58 (19:00 - 2 min street walk)
+  answer: pickup 18:43 (walk 90 s), drop-off 18:57, walk from drop-off 30 s
+  -> leave 18:41:30, arrive 18:57:30: kept
+  answer: drop-off 18:58, walk from drop-off 240 s -> arrive 19:02: removed (drt-arrives-late)
+```
 
 ### Why Direct Shift Happens Before Filtering
 
@@ -476,16 +568,17 @@ Direct DRT itineraries are shifted before the filter chain (not inside it) becau
 
 ### Walk-Only Competition
 
-Walk-only itineraries are **not** removed when DRT is the direct mode. This was an intentional change: walk should compete naturally with DRT. For short distances, walking may be faster and cheaper than waiting for a DRT vehicle.
+Walk-only itineraries are **not** removed when DRT is the direct mode. This was an intentional change: walk should compete naturally with DRT. For short distances, walking may arrive sooner than waiting for a DRT vehicle.
 
 ```
 Example:
   Origin to destination: 400m
-  Walk: 5 min, cost = 600 (300s * 2.0 walkReluctance)
-  DRT: 2 min ride + 90s walk + 8 min wait at the pickup point,
-       cost = 780 (90s * 2.0 walk + 480s * 1.0 wait + 120s * 1.0 ride, formula in §9)
-  -> Walk wins on cost, DRT wins on ride comfort
-  -> Both offered to user
+  Walk: 5 min, cost = 600 (300s * 2.0 walkReluctance), arrives 5 min after the requested time
+  DRT: the vehicle comes 8 min after the requested time; the passenger leaves 90 s before it,
+       walks 90 s, rides 2 min: arrives 10 min after the requested time,
+       cost = 300 (90s * 2.0 walk + 120s * 1.0 ride, formula in §9; no wait is charged)
+  -> Walk arrives first, DRT costs less
+  -> Which of the two is returned is decided by the filter chain (§12)
 ```
 
 ---
@@ -564,7 +657,7 @@ HTTP timeout: **60 seconds**.
 
 | Field | Usage in OTP |
 |-------|-------------|
-| `user_expected_pickup_time` | Vehicle pickup time. Access legs: DRTLeg start time (minus pickup walking). Egress and direct legs: end of the wait inside the leg (§9) |
+| `user_expected_pickup_time` | Vehicle pickup time. Access and direct legs: DRTLeg start time (minus pickup walking). Egress legs: end of the wait inside the leg (§9) |
 | `user_expected_dropoff_time` | DRTLeg end time (plus dropoff walking) |
 | `pickup_walking_seconds` | Walk time from origin/station to vehicle pickup point |
 | `dropoff_walking_seconds` | Walk time from vehicle dropoff to destination/station |
@@ -590,16 +683,16 @@ HTTP timeout: **60 seconds**.
 
 When Shotl returns `success: false`, a `ShotlBusinessRejectionException` is thrown, caught by the service layer, and the itinerary is flagged for deletion (no DRT available for that leg).
 
-Access shifting and leg decoration ask for their legs in batches (`POST {baseUrl}/v3/drt/time-estimations/batch`, see 20.4.5); a rejected item is treated exactly like a single rejection.
+Access shifting and leg decoration ask for their legs in batches (`POST {baseUrl}/v3/drt/time-estimations/batch`, see 20.4.5); a rejected item is treated exactly like a single rejection: that leg has no DRT. An access timed to its train (§6) is an item with `desired_dropoff_time` (epoch seconds) instead of `desired_pickup_time`; rides takes exactly one of the two per item. A failed request (4xx, a whole batch refused, 5xx, timeout) is reported as `DRT_ESTIMATE_FAILED` (§6, "Estimate failures").
 
 ### When the API Is Called (4 Contexts)
 
 | Context | When | Purpose |
 |---------|------|---------|
-| `ACCESS_SHIFTING` | Pre-Raptor, for access legs | Shift departure time by pickup delay |
+| `ACCESS_SHIFTING` | Pre-Raptor, for access legs (leave-at by pickup, arrive-by by drop-off) | Access duration and cost for RAPTOR (§4) |
 | `EGRESS_SHIFTING` | Pre-Raptor, for egress legs | (Currently unused; egress handled in decoration) |
-| `LEG_DECORATING` | Post-Raptor, in DecorateWithDRT filter | Replace car legs with real DRT data |
-| `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data |
+| `LEG_DECORATING` | Post-Raptor, in DecorateWithDRT filter | Re-time accesses to their trains, estimate egresses (§6) |
+| `DIRECT_SHIFTING` | After direct street routing | Replace direct car legs with real DRT data, origin to destination: by pickup at the requested time (leave-at), by latest drop-off (arrive-by, §7) |
 
 ### Request id, area time zone and journey availability
 
@@ -636,7 +729,7 @@ cost = (walkToPickup + walkFromDropoff) * walkReluctance
 Where:
 - `walkToPickup` = `pickup_walking_seconds` from Shotl (walk from origin to vehicle pickup)
 - `walkFromDropoff` = `dropoff_walking_seconds` from Shotl (walk from vehicle dropoff to destination/stop)
-- `waitingSeconds` = `max(0, user_expected_pickup_time - (legStartTime + pickup_walking_seconds))` — time the user waits at the pickup point for the vehicle
+- `waitingSeconds` = `max(0, user_expected_pickup_time - (setOff + pickup_walking_seconds))` — time the user waits at the pickup point for the vehicle. Only egress legs have one: `setOff` is when the passenger leaves the transit stop (the start of the street walk the final legs replace by the provider's walk). Access and direct legs have none
 - `drtDuration` = `user_expected_dropoff_time - user_expected_pickup_time` (actual ride time)
 - `walkReluctance` = **2.0** (default)
 - `waitReluctance` = **1.0** (same as transit wait)
@@ -664,7 +757,7 @@ totalDuration = 120 + 240 + 600 + 60 = 1020 seconds
 
 Compare with original A* car estimate for same path: 350 cost-seconds (based on OSM speeds, no waiting).
 
-Cost delta = 1200 - 350 = +850 cost-seconds added to itinerary's total cost.
+Cost delta = 1200 - 350 - the cost of the street walks next to the car leg (the final legs replace them by the provider's walks, which the 1200 counts) added to itinerary's total cost.
 
 ### Why Different Reluctances for Walk vs Ride vs Wait
 
@@ -680,13 +773,11 @@ The DRTLeg includes walking time in its start/end times:
 ```
 DRTLeg.endTime   = user_expected_dropoff_time + dropoff_walking_seconds
 
-Access legs (three-argument constructor, no waiting inside the leg):
+Access and direct legs (three-argument constructor, no waiting inside the leg):
 DRTLeg.startTime = user_expected_pickup_time - pickup_walking_seconds
 
-Egress and direct legs (four-argument constructor, waiting inside the leg):
-DRTLeg.startTime = legStartTime
-                   egress: the start time of the car leg it replaces
-                   direct: the requested departure time (request.dateTime())
+Egress legs (four-argument constructor, waiting inside the leg):
+DRTLeg.startTime = legStartTime = the start time of the car leg it replaces
 ```
 
 This means the leg represents the full door-to-vehicle-to-door experience, not just the ride portion.
@@ -799,22 +890,24 @@ DRT-relevant filters execute in this order:
 
 ### RemoveShortTransitItinerariesFilter (minTransitDuration)
 
-This custom filter removes itineraries where the **total** transit duration is below a configured threshold. Prevents itineraries with token transit usage (e.g., one bus stop) that exist only because DRT access/egress makes them technically feasible.
+This custom filter removes an itinerary when **any** of its transit legs is shorter than the threshold (the per-leg rule, Abel, 09d0b067cf, 2026-04-17). It prevents itineraries with token transit usage (e.g., one bus stop) that exist only because DRT access/egress makes them technically feasible.
 
 ```
-Config: minTransitDuration = 4m (in router-config.json)
+Config: minTransitDuration = 3m (router-config.json, all four environments)
+Per request: planConnection.itineraryFilter.minTransitDuration (0 = off), spec intermodal-fixes F6
 
 Example:
-  Itinerary A: DRT (10min) + Bus (3min) + DRT (8min) = 3min transit -> REMOVED
-  Itinerary B: DRT (10min) + Bus (12min) + Walk (5min) = 12min transit -> KEPT
+  Itinerary A: DRT (10min) + Bus (2min) + DRT (8min)         -> REMOVED (a 2 min leg)
+  Itinerary B: DRT (10min) + Bus (12min) + Walk (5min)       -> KEPT
+  Itinerary C: Walk + Metro (2min) + Metro (15min)           -> REMOVED (a 2 min leg)
 ```
 
-**Important fix (commit 8b2e8df1c7)**: The filter originally checked if ANY single transit leg was shorter than the minimum. This was wrong - it now sums ALL transit legs and checks the total:
+### Per-request cost filters
 
-```
-// WRONG (old): anyMatch(leg -> leg.getDuration() < minTransitDuration)
-// RIGHT (new): totalTransitDuration < minTransitDuration
-```
+`planConnection.itineraryFilter.transitCostLimit` sets OTP's `transitGeneralizedCostLimit` and
+`transitVsDirectCostLimit` sets `removeTransitWithHigherCostThanBestOnStreetOnly`, which compares
+transit with the best street-only itinerary (walking all the way, or OTP's direct DRT ride when DRT
+is in `modes.direct`). Both are absent by default: the configuration or OTP's default applies.
 
 ### Walk-Only Competition for Direct DRT
 
@@ -892,7 +985,11 @@ The cache key (`DrtEstimateRequest`) rounds coordinates and time to increase hit
 ```
 Coordinates: rounded to ~10m precision (4 decimal places)
 Pickup time: rounded to 5-minute intervals
+Dropoff time (an access timed to its train): exact to the second, so each train keeps its own ride
 ```
+
+A call that failed the request (§6, "Estimate failures") is cached as no estimate for the rest of
+the request, and its failure is kept for the routing error.
 
 ### Cache Lifetime
 
@@ -979,11 +1076,28 @@ Of these, the Transmodel API has `DRTEstimate.waitingSeconds` only.
   ],
   "routingDefaults": {
     "itineraryFilters": {
-      "minTransitDuration": "4m"
+      "minTransitDuration": "3m"
     }
   }
 }
 ```
+
+**Access/egress limits per environment** (the cap of `drt.accessEgress`, §2):
+
+| Environment config | WALK max duration | DRT max duration | DRT max stop count |
+|--------------------|-------------------|------------------|--------------------|
+| `config/local`, `config/docker-local` | 10 min (`maxDurationForMode.WALK`) | 30 min (`maxDurationForMode.DEMAND_RESPONSIVE_TRANSPORTATION`) | 500 (`maxStopCountForMode`) |
+| `config/staging`, `config/production` | 45 min (OTP default) | 45 min (OTP default) | 500 (OTP default) |
+
+**Feed service end (F11).** The GTFS graph-build step logs each feed's last service date from
+`calendar`/`calendar_dates`, and the last date the graph keeps within `transitServiceEnd`. The
+server exposes on the actuator's Prometheus endpoint (`FeedServiceEndMetrics`):
+
+- `otp_drt_feed_service_end_seconds{feed}`: the end of the feed's last service day in the graph;
+- `otp_drt_graph_service_end_seconds`: the end of the graph's last service day;
+
+both in epoch seconds, a service day ending at the start of the next one in the graph's time zone.
+No alert reads them yet (an infrastructure follow-up).
 
 `areasURL` is optional. Without it the journey-availability pre-filter (§22) is disabled.
 
@@ -1030,38 +1144,39 @@ Phase 1 - Street Routing:
   A* finds car path: Home -> Bus Stop X (2.1km, 4 min by car)
   Bus Stop X is in drt_stops.txt -> eligible
 
-Phase 2 - Access Shifting:
+Phase 2 - Access Estimate (margin 0, transfer slack 120 s):
   Shotl API call: pickup at Home, dropoff at Bus Stop X, desired 08:00
   Response:
-    expected_pickup: 08:07 (7 min wait)
+    expected_pickup: 08:07
     expected_dropoff: 08:15
     pickup_walking: 60s (walk to nearby pickup point)
     dropoff_walking: 30s (walk from dropoff to bus stop platform)
 
   Access Adapter:
-    duration = 60 + 480 + 30 = 570s
-    cost = (60 + 30) * 2.0 + 480 * 1.0 = 660 cost-seconds
-    departure shifted by 7 min (pickup delay)
+    wait = 08:07 - (08:00 + 60s) = 360s
+    door to platform = 60 + 360 + 480 + 30 = 930s (08:15:30)
+    RAPTOR duration = 930 - 120 (slack, added back by RAPTOR) = 810s
+    cost = (60 + 30) * 2.0 + 360 * 1.0 + 480 * 1.0 = 1020 cost-seconds
 
 Phase 3 - Raptor:
-  Searches for bus departing AFTER 08:15:30 (08:00 + 7min delay + 8min travel + 30s walk)
+  Boards buses departing from 08:15:30 (no departure shift, no hidden slack)
   Finds: Bus 42 departing 08:20, arriving downtown 08:45
   Walk from downtown stop to office: 3 min
 
 Phase 4 - Decoration:
-  Access leg already has DRTLeg from mapping phase (no extra API call)
+  Access re-timed to Bus 42: asked by drop-off 08:20 - 0 - 30s = 08:19:30
+  Answer: pickup 08:10, drop-off 08:18 (the passenger leaves at 08:09, after 08:00 -> serves)
   No egress car leg to decorate (walk egress)
 
 Result:
-  08:00 -> 08:01 Walk to DRT pickup (60s)
-  08:07 -> 08:15 DRT ride (wait 6 min, then 8 min ride)
-  08:15 -> 08:15:30 Walk from DRT dropoff to bus stop (30s)
+  08:09 -> 08:10 Walk to DRT pickup (60s)
+  08:10 -> 08:18 DRT ride
+  08:18 -> 08:18:30 Walk from DRT dropoff to bus stop (30s)
   08:20 -> 08:45 Bus 42
   08:45 -> 08:48 Walk to office
-  Total: 48 min, with 7 min waiting for DRT
 ```
 
-### Example 2: Transit + DRT Egress (Temporally Infeasible)
+### Example 2: Transit + DRT Egress (Connection Missed)
 
 **Scenario**: User takes train, needs DRT from station to home. DRT is busy.
 
@@ -1078,10 +1193,9 @@ Phase 4 - Decoration:
     expected_pickup: 17:25 (!!!)
     expected_dropoff: 17:35
 
-  Temporal check:
-    Passenger at pickup: 17:32
-    DRT expected pickup: 17:25
-    17:25 + 2 min tolerance = 17:27 < 17:32 -> INFEASIBLE!
+  Final legs check (no tolerance):
+    Passenger at pickup: 17:32 (+ egressBufferSeconds)
+    DRT expected pickup: 17:25 < 17:32 -> the connection is missed
 
   Result: itinerary flagged for deletion
   Reason: Shotl scheduled the vehicle before the passenger could possibly be there
@@ -1104,20 +1218,21 @@ Direct DRT Shifting:
     pickup_walking: 45s
     dropoff_walking: 20s
 
-  The leg starts at the requested departure; the vehicle picks up 600s later.
-  waiting = 600 - 45 = 555s (at the pickup point, after the 45s walk)
-  DRT cost = (45 + 20) * 2.0 + 555 * 1.0 + 90 * 1.0 = 775 cost-seconds (formula in §9)
-  DRT total time = 45s walk + 555s wait + 90s ride + 20s walk = 710s (11.8 min)
+  The vehicle picks up 600s after the requested departure; the passenger leaves 45s before
+  it (555s after the requested departure), so there is no wait and none is charged (§7).
+  DRT cost = (45 + 20) * 2.0 + 90 * 1.0 = 220 cost-seconds (formula in §9)
+  DRT trip = 45s walk + 90s ride + 20s walk = 155s, arriving 710s (11.8 min) after the
+  requested departure
 
 Walk itinerary:
   Walk cost = 360s * 2.0 = 720 cost-seconds
   Walk total time = 6 min
 
 Filter chain comparison:
-  Walk: 6 min, 720 cost
-  DRT: 11.8 min, 775 cost (no access/egress penalty applies, §10)
+  Walk: arrives 6 min after the requested departure, 720 cost
+  DRT: arrives 11.8 min after it, 220 cost (no access/egress penalty applies, §10)
 
-  Walk wins on time (6 min vs 11.8 min) and on cost (720 vs 775)
+  Walk arrives first (6 min vs 11.8 min); DRT costs less (220 vs 720)
   Which of the two is returned is decided by the filter chain (§12)
 ```
 
@@ -1182,7 +1297,7 @@ Phase 2 - Access Shifting:
 | File | Purpose |
 |------|---------|
 | `ext/demandresponsivetransportation/DecorateWithDRT.java` | Post-Raptor filter: decorates egress/direct car legs with Shotl data |
-| `ext/demandresponsivetransportation/DemandResponsiveTransportationAccessShifter.java` | Pre-Raptor: shifts access departure times using Shotl API |
+| `ext/demandresponsivetransportation/DemandResponsiveTransportationAccessShifter.java` | Pre-Raptor: estimates each DRT access (leave-at by pickup, arrive-by by drop-off, late ones dropped) for RAPTOR's duration and cost |
 | `ext/demandresponsivetransportation/DemandResponsiveTransportationAccessAdapter.java` | Wraps access/egress with real DRT timing and cost data |
 | `ext/demandresponsivetransportation/DemandResponsiveTransportationService.java` | Service interface for DRT providers |
 | `ext/demandresponsivetransportation/CachingDemandResponsiveTransportationService.java` | Base class with error handling and logging |
@@ -1397,7 +1512,7 @@ One concern is that Shotl estimates contain an `id` field that may be used for b
 
 #### 20.4.5 Shotl API Batch Endpoint — IMPLEMENTED
 
-**Implemented** (docker-compose `docs/features/intermodal-batch-estimates.md`): access shifting sends every unique access estimate in **one** `POST v3/drt/time-estimations/batch`, and `DecorateWithDRT` sends every unique leg in a second one, so a search makes two calls instead of 16-50. The request carries the shared fields once (`area_id`, `user_id`, `ride_type`, `passengers`, `passenger_fare_type`, `pickup_shift`) and `items[{key, desired_pickup_location, desired_dropoff_location, desired_pickup_time}]`; the answer is `{success, data: {results: [{key, success, data | reason}]}}`, mapped back by key (a missing key or a rejection is `null`, as a single call would be).
+**Implemented** (docker-compose `docs/features/intermodal-batch-estimates.md`): access shifting sends every unique access estimate in **one** `POST v3/drt/time-estimations/batch`, and `DecorateWithDRT` sends every unique leg in a second one, so a search makes two calls instead of 16-50. The request carries the shared fields once (`area_id`, `user_id`, `ride_type`, `passengers`, `passenger_fare_type`, `pickup_shift`) and `items[{key, desired_pickup_location, desired_dropoff_location, desired_pickup_time | desired_dropoff_time}]`; the answer is `{success, data: {results: [{key, success, data | reason}]}}`, mapped back by key (a missing key or a rejection is `null`, as a single call would be).
 
 - `DemandResponsiveTransportationService.arrivalTimesBatch` has a default that asks leg by leg on `DrtIoExecutor`, so other providers and the test stub keep working.
 - `PerRequestDemandResponsiveTransportationService` answers cached legs itself and sends only its misses, once per rounded key.
@@ -1464,11 +1579,18 @@ Waiting at the pickup point is part of a DRT leg's duration and cost (§9):
 `DRTLeg.waitingSeconds = max(0, vehiclePickup - (legStart + walkToPickup))`, exposed as
 `DRTEstimate.waitingSeconds` in both GraphQL APIs. Tests: `model/DRTLegWaitingTimeTest.java`.
 
-- **Egress and direct legs** are built with an explicit `legStartTime` (the 4-arg `DRTLeg`
-  constructor), so the wait is inside the leg.
-- **Access legs** use the 3-arg constructor, which back-computes the start time with zero
-  waiting. Gaps before an access `DRTLeg` can therefore still exist, which is why
+- **Egress legs** are built with an explicit `legStartTime` (the 4-arg `DRTLeg`
+  constructor), so the wait is inside the leg. The cost counts it from when the passenger sets
+  off from the transit stop (the start of the street walk the final legs replace by the
+  provider's walk), so every second after the arrival is charged once.
+- **Access and direct legs** use the 3-arg constructor, which back-computes the start time with
+  zero waiting (direct: the passenger leaves in time for the pickup, no wait is charged, §7). Gaps before an access `DRTLeg` can therefore still exist, which is why
   `fixTemporalOverlaps` (§11) keeps its gap-preserving logic.
+- **Before RAPTOR** the access adapter counts the wait at the pickup once, inside its duration
+  (§4, F1). **After RAPTOR** an access timed to its train has no wait at the pickup: the passenger
+  leaves pickup − walk before; the time between the requested time and leaving is not a wait (§6,
+  accepted approximation). An access that keeps its before-RAPTOR estimate keeps that wait in its
+  cost.
 
 ---
 

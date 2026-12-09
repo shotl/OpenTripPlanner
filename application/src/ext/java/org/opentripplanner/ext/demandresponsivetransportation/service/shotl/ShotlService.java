@@ -15,10 +15,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 import org.opentripplanner.ext.demandresponsivetransportation.BatchEstimatesUnsupportedException;
 import org.opentripplanner.ext.demandresponsivetransportation.CachingDemandResponsiveTransportationService;
 import org.opentripplanner.ext.demandresponsivetransportation.DemandResponsiveTransportationServiceParameters;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtEstimateItem;
+import org.opentripplanner.ext.demandresponsivetransportation.DrtEstimateRefusedException;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtRequestContext;
 import org.opentripplanner.framework.geometry.WgsCoordinate;
 import org.opentripplanner.framework.io.OtpHttpClient;
@@ -89,6 +91,79 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
     String requestId,
     String areaTimezone
   ) {
+    return query(
+      paxAppId,
+      areaId,
+      userId,
+      rideType,
+      fromCoordinate,
+      toCoordinate,
+      regularPassengers,
+      wheelchairPassengers,
+      desiredPickupTime,
+      null,
+      context,
+      passengerFareType,
+      acceptLanguage,
+      requestId,
+      areaTimezone
+    );
+  }
+
+  @Override
+  protected ShotlArrivalEstimateResponse queryArrivalTimesByDropoff(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
+    return query(
+      paxAppId,
+      areaId,
+      userId,
+      rideType,
+      fromCoordinate,
+      toCoordinate,
+      regularPassengers,
+      wheelchairPassengers,
+      null,
+      desiredDropoffTime,
+      context,
+      passengerFareType,
+      acceptLanguage,
+      requestId,
+      areaTimezone
+    );
+  }
+
+  /** One estimate from the single route, by its desired pickup time or its dropoff time. */
+  private ShotlArrivalEstimateResponse query(
+    String paxAppId,
+    String areaId,
+    String userId,
+    String rideType,
+    WgsCoordinate fromCoordinate,
+    WgsCoordinate toCoordinate,
+    int regularPassengers,
+    int wheelchairPassengers,
+    Instant desiredPickupTime,
+    Instant desiredDropoffTime,
+    DrtRequestContext context,
+    List<PassengerFareType> passengerFareType,
+    String acceptLanguage,
+    String requestId,
+    String areaTimezone
+  ) {
     var uri = UriBuilder.fromUri(timeEstimateUri).build();
 
     // Create the request body
@@ -115,7 +190,7 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
       dropoffLocation,
       passengers,
       desiredPickupTime != null ? desiredPickupTime.getEpochSecond() : null,
-      null // desiredDropoffTime not provided in current interface
+      desiredDropoffTime != null ? desiredDropoffTime.getEpochSecond() : null
     );
 
     // Always send pickup_shift=true for access/egress and leg decoration requests
@@ -135,7 +210,7 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
 
     LOG.debug(
       "[DRT] API REQUEST | context={} | url={} | areaId={} | userId={} | rideType={} | " +
-      "from=({},{}) | to=({},{}) | passengers=(regular={}, wheelchair={}) | pickupTime={}",
+      "from=({},{}) | to=({},{}) | passengers=(regular={}, wheelchair={}) | pickupTime={} | dropoffTime={}",
       context,
       uri,
       areaId,
@@ -147,7 +222,8 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
       toCoordinate.longitude(),
       regularPassengers,
       wheelchairPassengers,
-      desiredPickupTime
+      desiredPickupTime,
+      desiredDropoffTime
     );
 
     LOG.debug("[DRT] API REQUEST BODY | context={} | body={}", context, jsonBody);
@@ -168,7 +244,7 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
           }
         }
       );
-    } catch (Exception e) {
+    } catch (RuntimeException e) {
       LOG.error(
         "[DRT] API HTTP ERROR | context={} | areaId={} | url={} | request={} | error={}",
         context,
@@ -177,7 +253,7 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
         jsonBody,
         e.getMessage()
       );
-      throw e;
+      throw refusedOrAsIs(e);
     }
 
     if (!apiResponse.success()) {
@@ -359,7 +435,11 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
         .putObject("desired_dropoff_location")
         .put("latitude", item.to().latitude())
         .put("longitude", item.to().longitude());
-      if (item.pickupTime() != null) {
+      // An access timed to its train is asked by its latest dropoff time, any other leg by its
+      // pickup time; rides accepts exactly one of the two per item.
+      if (item.dropoffTime() != null) {
+        node.put("desired_dropoff_time", item.dropoffTime().getEpochSecond());
+      } else if (item.pickupTime() != null) {
         node.put("desired_pickup_time", item.pickupTime().getEpochSecond());
       }
     }
@@ -389,14 +469,13 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
       if (routeMissing(e)) {
         throw new BatchEstimatesUnsupportedException("rides has no batch route at " + uri);
       }
-      throw e;
+      throw refusedOrAsIs(e);
+    }
+    if (!answer.success() && answer.reason() != null) {
+      throw new ShotlBusinessRejectionException(answer.reason());
     }
     if (!answer.success() || answer.data() == null || answer.data().results() == null) {
-      var reason = answer.reason();
-      throw new IllegalStateException(
-        "batch rejected: " +
-        (reason != null ? reason.code() + " " + reason.message() : "no results")
-      );
+      throw new IllegalStateException("batch answered without results");
     }
     var byKey = new HashMap<String, ShotlBatchApiResponse.Item>();
     for (var result : answer.data().results()) {
@@ -441,6 +520,46 @@ public class ShotlService extends CachingDemandResponsiveTransportationService {
     }
     var message = e.getMessage();
     return status == 404 && (message == null || !message.contains("resource-not-found"));
+  }
+
+  /**
+   * A client error (4xx) means rides refused the request itself (an unknown user, area or ride
+   * type): it becomes a {@link DrtEstimateRefusedException} with rides' reason code from the body
+   * ({@code error.code}, or {@code reason.code}). Anything else stays as it is: a technical
+   * failure.
+   */
+  static RuntimeException refusedOrAsIs(RuntimeException e) {
+    int status = statusOf(e);
+    if (status >= 400 && status < 500) {
+      return new DrtEstimateRefusedException(reasonCodeOf(e), e);
+    }
+    return e;
+  }
+
+  /** rides' reason code in the body of a failed call; null when the body names none. */
+  @Nullable
+  static String reasonCodeOf(Exception e) {
+    var message = e.getMessage();
+    if (message == null) {
+      return null;
+    }
+    var matcher = STATUS_CODE.matcher(message);
+    if (!matcher.find()) {
+      return null;
+    }
+    var body = message.substring(matcher.end()).replaceFirst("^:\\s*", "");
+    try {
+      var root = MAPPER.readTree(body);
+      for (var envelope : List.of("error", "reason")) {
+        var code = root.path(envelope).path("code");
+        if (code.isTextual() && !code.asText().isBlank()) {
+          return code.asText();
+        }
+      }
+    } catch (Exception unreadable) {
+      // an unreadable body names no reason
+    }
+    return null;
   }
 
   /** The HTTP status a failed call names in its message; 0 when it names none. */

@@ -36,4 +36,11 @@ public enum RoutingErrorCode {
    * The location was found, but no stops could be found within the search radius.
    */
   NO_STOPS_IN_RANGE,
+
+  /**
+   * The demand-responsive transportation (DRT) provider failed the request: it refused it (the
+   * description is the provider's reason code) or it could not answer (the description is
+   * {@code technical}). Itineraries that need no DRT estimate are still returned.
+   */
+  DRT_ESTIMATE_FAILED,
 }

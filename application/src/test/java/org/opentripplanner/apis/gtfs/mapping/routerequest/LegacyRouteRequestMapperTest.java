@@ -30,6 +30,7 @@ import org.opentripplanner.apis.gtfs.generated.GraphQLTypes;
 import org.opentripplanner.ext.fares.impl.DefaultFareService;
 import org.opentripplanner.model.plan.PlanTestConstants;
 import org.opentripplanner.routing.api.request.RouteRequest;
+import org.opentripplanner.routing.api.request.StreetMode;
 import org.opentripplanner.routing.api.request.preference.TimeSlopeSafetyTriangle;
 import org.opentripplanner.routing.api.request.preference.TransferPreferences;
 import org.opentripplanner.routing.api.request.preference.VehicleParkingPreferences;
@@ -69,6 +70,36 @@ class LegacyRouteRequestMapperTest implements PlanTestConstants {
       SchemaFactory.createSchemaWithDefaultInjection(routeRequest),
       GraphFinder.getInstance(graph, transitService::findRegularStopsByBoundingBox),
       routeRequest
+    );
+  }
+
+  /** Spec intermodal-fixes §4.10: the DRT reach limits map on the legacy plan query too. */
+  @Test
+  void mapsTheDrtReachLimits() {
+    Map<String, Object> arguments = Map.of(
+      "drt",
+      Map.of(
+        "areaId",
+        "area-1",
+        "passengers",
+        Map.of("regular", 1, "wheelchair", 0),
+        "accessEgress",
+        Map.of("maxDrtDuration", Duration.ofMinutes(10), "maxDrtStopCount", 50)
+      )
+    );
+
+    var accessEgress = LegacyRouteRequestMapper.toRouteRequest(executionContext(arguments), context)
+      .preferences()
+      .street()
+      .accessEgress();
+
+    assertEquals(
+      Duration.ofMinutes(10),
+      accessEgress.maxDuration().valueOf(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION)
+    );
+    assertEquals(
+      50,
+      accessEgress.maxStopCountLimit().limitForMode(StreetMode.DEMAND_RESPONSIVE_TRANSPORTATION)
     );
   }
 

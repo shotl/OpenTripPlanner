@@ -960,41 +960,6 @@ class DRTCostAndTimingIntegrationTest {
       int waiting = Math.max(0, pickupDelay - walkToPickup);
       assertEquals(0, waiting, "Walk exceeds delay -> no waiting");
     }
-
-    /**
-     * Shifted departure = requestedDeparture + pickupDelay.
-     * Access arrival at stop = shiftedDeparture + accessDuration.
-     */
-    @Test
-    void shiftedDepartureAndArrival() {
-      long requestedDeparture = BASE_EPOCH; // 10:00:00
-      int pickupDelaySeconds = 720; // 12 min
-      long shiftedDeparture = requestedDeparture + pickupDelaySeconds; // 10:12:00
-
-      int walkToPickup = 120;
-      int waiting = 600;
-      int drtRide = 480;
-      int walkFromDropoff = 30;
-      int buffer = 0;
-      int accessDuration = walkToPickup + waiting + drtRide + walkFromDropoff + buffer; // 1230s
-      assertEquals(1230, accessDuration);
-
-      long accessArrivalAtStop = shiftedDeparture + accessDuration; // 10:32:30
-      // Verify: 10:12:00 + 1230s = 10:32:30
-      assertEquals(BASE_EPOCH + 720 + 1230, accessArrivalAtStop);
-    }
-
-    /**
-     * Access adapter's earliestDepartureTime = requestedDeparture + pickupDelay.
-     */
-    @Test
-    void earliestDepartureTimeShiftedByDelay() {
-      int requestedDepartureSecOfDay = 36000; // 10:00:00
-      int pickupDelay = 720; // 12 min
-
-      int shifted = requestedDepartureSecOfDay + pickupDelay;
-      assertEquals(36720, shifted, "10:12:00 in seconds of day");
-    }
   }
 
   // ============================================================================

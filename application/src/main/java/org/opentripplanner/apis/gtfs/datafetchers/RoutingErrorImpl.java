@@ -18,8 +18,12 @@ public class RoutingErrorImpl implements GraphQLDataFetchers.GraphQLRoutingError
 
   @Override
   public DataFetcher<String> description() {
-    return environment ->
-      PlannerErrorMapper.mapMessage(getSource(environment)).message.get(environment.getLocale());
+    return environment -> {
+      var error = getSource(environment);
+      return error.description != null
+        ? error.description
+        : PlannerErrorMapper.mapMessage(error).message.get(environment.getLocale());
+    };
   }
 
   @Override

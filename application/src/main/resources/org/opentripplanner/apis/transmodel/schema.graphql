@@ -1809,6 +1809,8 @@ enum ReportType {
 }
 
 enum RoutingErrorCode {
+  "The demand-responsive transportation provider failed the request. The description is the provider's reason code when it refused the request, or 'technical'. Itineraries that need no estimate are still returned."
+  drtEstimateFailed
   "The specified location is not close to any streets or transit stops"
   locationNotFound
   "No stops are reachable from the location specified. You can try searching using a different access or egress mode"
@@ -2090,14 +2092,26 @@ scalar Long
 "Time using the format: `HH:MM:SS`. Example: `18:25:43`"
 scalar Time
 
+"How far OTP looks for transit stops from the origin and to the destination when the access and egress mode is DRT, for this request. A field left out keeps the server's configuration or OTP's default. A value can lower the server's limit for its mode but never raise it: a value above the limit, a negative duration or a stop count below 1 is rejected with an error."
+input DRTAccessEgressInput {
+  "The longest DRT drive to or from a stop (the DRT access/egress limit). At most the server's limit for DRT."
+  maxDrtDuration: Duration
+  "The most stops a DRT access or egress reaches. From 1 to the server's limit for DRT."
+  maxDrtStopCount: Int
+  "The longest walk to or from a stop (the WALK access/egress limit). At most the server's limit for WALK."
+  maxWalkDuration: Duration
+}
+
 "Input for DRT (Demand Responsive Transport) ride request."
 input DRTInput {
+  "How far OTP looks for stops by DRT and on foot for this request. Absent keeps the server's configuration."
+  accessEgress: DRTAccessEgressInput
   "Area ID for the DRT service."
   areaId: String
   "Reluctance multiplier applied to CAR-based egress generalized cost before RAPTOR routing. A value of 1.0 (default) means no cost inflation. Values greater than 1.0 make DRT egress paths appear more expensive, compensating for the fact that real DRT travel times are typically longer than plain CAR routing estimates."
   egressReluctance: Float = 1.0
-  "Passenger information for the DRT ride."
-  passengers: DRTPassengersInput
+  "Passenger information for the DRT ride. Required: a request without it is a validation error."
+  passengers: DRTPassengersInput!
   "Passenger app ID."
   paxAppId: String
   "Type of ride requested."
@@ -2109,9 +2123,9 @@ input DRTInput {
 "Passenger information for a DRT ride."
 input DRTPassengersInput {
   "Number of regular passengers."
-  regular: Int
+  regular: Int!
   "Number of wheelchair passengers."
-  wheelchair: Int
+  wheelchair: Int!
 }
 
 "Filter trips by disallowing lines involving certain elements. If both lines and authorities are specified, only one must be valid for each line to be banned. If a line is both banned and whitelisted, it will be counted as banned."

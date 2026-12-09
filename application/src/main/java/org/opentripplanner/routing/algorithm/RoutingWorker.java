@@ -10,11 +10,13 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import javax.annotation.Nullable;
 import org.opentripplanner.ext.demandresponsivetransportation.DemandResponsiveTransportationService;
+import org.opentripplanner.ext.demandresponsivetransportation.DrtFinalLegs;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtIoExecutor;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtLogContext;
 import org.opentripplanner.ext.demandresponsivetransportation.DrtRequestContext;
@@ -40,6 +42,7 @@ import org.opentripplanner.routing.algorithm.raptoradapter.router.street.DirectS
 import org.opentripplanner.routing.api.request.RouteRequest;
 import org.opentripplanner.routing.api.request.StreetMode;
 import org.opentripplanner.routing.api.response.RoutingError;
+import org.opentripplanner.routing.api.response.RoutingErrorCode;
 import org.opentripplanner.routing.api.response.RoutingResponse;
 import org.opentripplanner.routing.error.RoutingValidationException;
 import org.opentripplanner.routing.framework.DebugTimingAggregator;
@@ -174,6 +177,9 @@ public class RoutingWorker {
       filteredItineraries = filterChain.filter(itineraries);
       routingErrors.addAll(filterChain.getRoutingErrors());
     }
+    routingErrors.addAll(
+      drtEstimateFailures(serverContext.demandResponsiveTransportationServices())
+    );
 
     if (LOG.isDebugEnabled()) {
       LOG.debug(
@@ -288,6 +294,25 @@ public class RoutingWorker {
   }
 
   /**
+   * A routing error for each DRT provider that failed this request (refused it, or could not
+   * answer), next to the itineraries that need no estimate (spec intermodal-fixes F7). A leg the
+   * provider refused on its own is not a failure.
+   */
+  static List<RoutingError> drtEstimateFailures(
+    @Nullable List<DemandResponsiveTransportationService> services
+  ) {
+    if (services == null) {
+      return List.of();
+    }
+    return services
+      .stream()
+      .map(DemandResponsiveTransportationService::estimateFailure)
+      .flatMap(Optional::stream)
+      .map(f -> new RoutingError(RoutingErrorCode.DRT_ESTIMATE_FAILED, null, f.description()))
+      .toList();
+  }
+
+  /**
    * For each direct DRT itinerary, call the DRT provider API to replace stale A*-based car
    * times and costs with real DRT pickup/dropoff times and correctly computed generalized cost.
    * This is analogous to what {@link DemandResponsiveTransportationAccessShifter} does for
@@ -313,7 +338,7 @@ public class RoutingWorker {
       .stream()
       .map(i ->
         CompletableFuture.supplyAsync(
-          () -> shiftDirectDrtItinerary(i, service, walkReluctance, carReluctance),
+          () -> shiftDirectDrtItinerary(request, i, service, walkReluctance, carReluctance),
           io
         )
       )
@@ -324,89 +349,123 @@ public class RoutingWorker {
   /**
    * Shift a single direct DRT itinerary by calling the DRT API for each car leg,
    * replacing it with a {@link DRTLeg} that has real times and correct generalized cost.
+   * <p>
+   * Both modes ask the ride from the itinerary's origin to its destination, as the access
+   * re-timing does (spec intermodal-fixes F2), so the provider's walks are the whole walks the
+   * final legs show, and they replace the street walks next to the car leg in the cost too.
+   * Leave-at asks it by pickup at the requested time. Arrive-by asks it by its latest dropoff, the
+   * requested arrival minus the walk from the dropoff to the destination. That walk is OTP's
+   * street walk after the car leg (no estimate exists before this ask). In both modes the
+   * passenger leaves in time for the pickup (no wait is charged), and the legs before the ride
+   * move with it. Whether an arrive-by answer still arrives by the requested time is the
+   * decoration's real-answer check (F3): an itinerary that ends late is removed there.
    *
-   * @return the updated itinerary, or {@code null} if DRT is not available for this trip.
+   * @return the updated itinerary, or {@code null} if DRT is not available for this trip: no
+   *         answer, or an answer without its pickup or dropoff time (no times are invented).
    */
   @Nullable
-  private Itinerary shiftDirectDrtItinerary(
+  static Itinerary shiftDirectDrtItinerary(
+    RouteRequest request,
     Itinerary itinerary,
     DemandResponsiveTransportationService service,
     double walkReluctance,
     double carReluctance
   ) {
+    var extData = request.demandResponsiveExtData();
     var allLegs = itinerary.getLegs();
     var updatedLegs = new ArrayList<Leg>(allLegs.size());
     int costDelta = 0;
 
-    for (var leg : allLegs) {
+    for (int index = 0; index < allLegs.size(); index++) {
+      var leg = allLegs.get(index);
       if (leg instanceof StreetLeg sl && sl.getMode().isInCar()) {
-        var drtResponse = service.arrivalTimes(
-          request.demandResponsiveExtData().paxAppId(),
-          request.demandResponsiveExtData().areaId(),
-          request.demandResponsiveExtData().userId(),
-          request.demandResponsiveExtData().rideType(),
-          leg.getFrom().coordinate,
-          leg.getTo().coordinate,
-          request.demandResponsiveExtData().passengers().regular(),
-          request.demandResponsiveExtData().passengers().wheelchair(),
-          request.dateTime(),
-          DrtRequestContext.DIRECT_SHIFTING,
-          request.demandResponsiveExtData().passengerFareType(),
-          true,
-          request.demandResponsiveExtData().acceptLanguage(),
-          request.demandResponsiveExtData().requestId(),
-          request.demandResponsiveExtData().areaTimezone()
-        );
+        Instant latestDropoff = request.arriveBy()
+          ? request.dateTime().minusSeconds(walkAfterSeconds(allLegs, index))
+          : null;
+        var origin = allLegs.get(0).getFrom().coordinate;
+        var destination = allLegs.get(allLegs.size() - 1).getTo().coordinate;
+        var drtResponse = latestDropoff != null
+          ? service.arrivalTimesByDropoff(
+            extData.paxAppId(),
+            extData.areaId(),
+            extData.userId(),
+            extData.rideType(),
+            origin,
+            destination,
+            extData.passengers().regular(),
+            extData.passengers().wheelchair(),
+            latestDropoff,
+            DrtRequestContext.DIRECT_SHIFTING,
+            extData.passengerFareType(),
+            extData.acceptLanguage(),
+            extData.requestId(),
+            extData.areaTimezone()
+          )
+          : service.arrivalTimes(
+            extData.paxAppId(),
+            extData.areaId(),
+            extData.userId(),
+            extData.rideType(),
+            origin,
+            destination,
+            extData.passengers().regular(),
+            extData.passengers().wheelchair(),
+            request.dateTime(),
+            DrtRequestContext.DIRECT_SHIFTING,
+            extData.passengerFareType(),
+            true,
+            extData.acceptLanguage(),
+            extData.requestId(),
+            extData.areaTimezone()
+          );
 
-        if (drtResponse == null) {
+        if (
+          drtResponse == null ||
+          drtResponse.user_expected_pickup_time() == null ||
+          drtResponse.user_expected_dropoff_time() == null
+        ) {
           LOG.warn(
-            "No DRT estimate for direct leg ({},{}) → ({},{}), discarding itinerary",
-            leg.getFrom().coordinate.latitude(),
-            leg.getFrom().coordinate.longitude(),
-            leg.getTo().coordinate.latitude(),
-            leg.getTo().coordinate.longitude()
+            "No DRT estimate with times for direct ride ({},{}) → ({},{}), discarding itinerary",
+            origin.latitude(),
+            origin.longitude(),
+            destination.latitude(),
+            destination.longitude()
           );
           return null;
         }
 
-        // For direct DRT, the user departs at request.dateTime(). Compute the waiting time
-        // between arriving at the pickup point and the vehicle picking up.
-        long waitingSeconds = DRTLeg.computeWaitingSeconds(drtResponse, request.dateTime());
-        int legCost = DRTLeg.computeGeneralizedCost(
-          drtResponse,
-          walkReluctance,
-          carReluctance,
-          waitingSeconds,
-          1.0 // waitReluctance, same as transit wait
-        );
-        var legStartTime = request.dateTime().atZone(sl.getStartTime().getZone());
-        costDelta += legCost - sl.getGeneralizedCost();
-        updatedLegs.add(new DRTLeg(sl, drtResponse, legCost, legStartTime));
+        // The passenger leaves in time for the pickup, in both modes: no wait is charged, as
+        // OTP charges none before a transit itinerary's first departure and the access
+        // re-timing charges none either.
+        int legCost = DRTLeg.computeGeneralizedCost(drtResponse, walkReluctance, carReluctance);
+        costDelta +=
+          legCost - sl.getGeneralizedCost() - DrtFinalLegs.replacedWalkCost(allLegs, index);
+        updatedLegs.add(new DRTLeg(sl, drtResponse, legCost));
 
-        long walkToPickup = drtResponse.pickup_walking_seconds() != null
-          ? drtResponse.pickup_walking_seconds()
-          : 0L;
-        long walkFromDropoff = drtResponse.dropoff_walking_seconds() != null
-          ? drtResponse.dropoff_walking_seconds()
-          : 0L;
         LOG.info(
-          "[DRT] direct decoration | from=({},{}) → ({},{}) | pickupTime={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s | waitingSeconds={}s | cost={}",
+          "[DRT] direct decoration | from=({},{}) → ({},{}) | {}={} | expectedPickup={} | expectedDropoff={} | walkToPickup={}s | walkFromDropoff={}s | cost={}",
           sl.getFrom().coordinate.latitude(),
           sl.getFrom().coordinate.longitude(),
           sl.getTo().coordinate.latitude(),
           sl.getTo().coordinate.longitude(),
-          request.dateTime(),
+          latestDropoff != null ? "latestDropoff" : "pickupTime",
+          latestDropoff != null ? latestDropoff : request.dateTime(),
           drtResponse.user_expected_pickup_time(),
           drtResponse.user_expected_dropoff_time(),
-          walkToPickup,
-          walkFromDropoff,
-          waitingSeconds,
+          drtResponse.pickup_walking_seconds() != null ? drtResponse.pickup_walking_seconds() : 0L,
+          drtResponse.dropoff_walking_seconds() != null
+            ? drtResponse.dropoff_walking_seconds()
+            : 0L,
           legCost
         );
       } else {
         updatedLegs.add(leg);
       }
     }
+
+    // The legs before the ride end when it starts (the passenger leaves later or earlier than
+    // the street search guessed).
+    updatedLegs = alignLegsBeforeFirstDrtLeg(updatedLegs);
 
     // Fix temporal overlaps: if the DRT leg times push into adjacent walk legs, shift them.
     updatedLegs = fixTemporalOverlaps(updatedLegs);
@@ -420,6 +479,35 @@ public class RoutingWorker {
     }
 
     return itinerary;
+  }
+
+  /** The street time after a direct car leg, to the destination: the walk from the dropoff. */
+  private static long walkAfterSeconds(List<Leg> legs, int carLegIndex) {
+    long walk = 0;
+    for (int j = carLegIndex + 1; j < legs.size(); j++) {
+      walk += Math.max(0, legs.get(j).getDuration().toSeconds());
+    }
+    return walk;
+  }
+
+  /** Each leg before the first DRT leg is moved to end where the next one starts. */
+  private static ArrayList<Leg> alignLegsBeforeFirstDrtLeg(ArrayList<Leg> legs) {
+    int first = -1;
+    for (int i = 0; i < legs.size(); i++) {
+      if (legs.get(i) instanceof DRTLeg) {
+        first = i;
+        break;
+      }
+    }
+    var result = new ArrayList<>(legs);
+    for (int j = first - 1; j >= 0; j--) {
+      var leg = result.get(j);
+      var shift = Duration.between(leg.getEndTime(), result.get(j + 1).getStartTime());
+      if (!shift.isZero()) {
+        result.set(j, leg.withTimeShift(shift));
+      }
+    }
+    return result;
   }
 
   /**
