@@ -1,7 +1,13 @@
 name: Build & Deploy
 
-# shotool v4. A push to feature/drt-mode, this fork's staging branch, deploys staging; a v* tag
-# deploys production. OTP graphs are built by the Airflow routing_otp_build DAG, not here.
+# A copy of shotl/shotool's reusable deploy workflow (.github/workflows/deploy.yaml at v4.4.1) with
+# its inputs written in: this repository is public, and GitHub doesn't let a public repository call
+# a reusable workflow from a private one. On a shotool upgrade, copy the new version the same way.
+# Changes from the original: the inputs; the check job first; release tags are compared with
+# feature/drt-mode, not main; the deploy timeout is 15m because OTP loads its graph at startup.
+#
+# A push to feature/drt-mode deploys staging; a v* tag deploys production. OTP graphs are built by
+# the Airflow routing_otp_build DAG, not here.
 on:
   push:
     branches:
@@ -16,14 +22,249 @@ jobs:
   check:
     uses: ./.github/workflows/ci.yaml
 
-  deploy:
+  resolve:
     needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      environment: ${{ steps.resolve.outputs.environment }}
+      github-environment: ${{ steps.resolve.outputs.github-environment }}
+      app-version: ${{ steps.resolve.outputs.app-version }}
+      builds: ${{ steps.resolve.outputs.builds }}
+      started-at: ${{ steps.resolve.outputs.started-at }}
+      not-on-branch: ${{ steps.release-source.outputs.not-on-branch }}
+      tag-message: ${{ steps.release-source.outputs.tag-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          STAGING_BRANCH: feature/drt-mode
+          IMAGE_REPOSITORY: otp
+          NON_BUILD_PATHS: 'k8s/|docs/|\.github/|[^ ]*\.md '
+          DOCKERFILE_PATH: Dockerfile
+          BUILD_CONTEXT: .
+          PLATFORMS: linux/amd64
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            "refs/heads/${STAGING_BRANCH:?}") environment=staging; github_environment=Staging; short=stg ;;
+            refs/tags/v*) environment=production; github_environment=Production; short=prod ;;
+            *) echo "::error::$GITHUB_REF deploys nowhere: expected $STAGING_BRANCH or a v* tag"; exit 1 ;;
+          esac
+
+          builds=false app_version=""
+          if [[ -n "$IMAGE_REPOSITORY" ]]; then
+            builds=true
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              # A release is identified by its tag: the version people reference.
+              app_version="${GITHUB_REF#refs/tags/}"
+            else
+              # Content-addressed: identical build inputs give an identical tag, so a
+              # deploy-only commit reuses the image already in ECR.
+              # The mode catches a lone `chmod +x`; the build inputs catch a new platform or
+              # Dockerfile with unchanged sources.
+              hash=$({
+                git ls-tree -r HEAD --format='%(path) %(objectname) %(objectmode)' \
+                  | { grep -vE "^(${NON_BUILD_PATHS})" || true; }
+                printf '%s\n' "$DOCKERFILE_PATH" "$BUILD_CONTEXT" "$PLATFORMS"
+              } | sha256sum | cut -c1-12)
+              app_version="${short}-src-${hash}"
+            fi
+          fi
+          {
+            echo "environment=$environment"
+            echo "github-environment=$github_environment"
+            echo "app-version=$app_version"
+            echo "builds=$builds"
+            echo "started-at=$(date +%s)"
+          } >> "$GITHUB_OUTPUT"
+      # Release tags belong on feature/drt-mode, this fork's working branch. One may sit on a commit that isn't
+      # on main: a release cut from a release branch, leaving out commits already there
+      # (shotl-delivery). Nothing forbids it, so it is marked instead: a warning here, and shotool
+      # flags the Slack messages and the run summary with the tag's annotation. Informational
+      # only: if the check can't run, it warns and the deploy goes on. Not the default branch: in
+      # a repository that promotes staging to main, the default is staging, which never has the
+      # promotion's merge commit.
+      - id: release-source
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          tag="${GITHUB_REF#refs/tags/}" default=feature/drt-mode
+          # Compare main with the tagged commit: "behind" or "identical" means the commit is on
+          # main; "ahead" or "diverged" means it isn't.
+          if ! status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$default...$GITHUB_SHA" --jq .status); then
+            echo "::warning title=Release source unchecked::Couldn't check whether $tag is on $default; deploying anyway."
+            exit 0
+          fi
+          case "$status" in
+            identical|behind) exit 0 ;;
+          esac
+          echo "::warning title=Not on $default::$tag is on a commit that isn't on $default: this release leaves out commits that are on it."
+          # The annotation says what is left out and why; a lightweight tag has none.
+          message=""
+          object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha') || object=""
+          if [[ "$object" == "tag "* ]]; then
+            message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/${object#tag }" --jq .message) || message=""
+          fi
+          delimiter="EOF_$(openssl rand -hex 8)"
+          {
+            echo "not-on-branch=$default"
+            echo "tag-message<<$delimiter"
+            printf '%s\n' "$message"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.builds == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       contents: read
       id-token: write
-    uses: shotl/shotool/.github/workflows/deploy.yaml@v4.4.1
-    with:
-      shotool-version: v4.4.1
-      staging-branch: feature/drt-mode
-      image-repository: otp
-    secrets: inherit
+    outputs:
+      duration: ${{ steps.timing.outputs.duration }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.SHOTOOL_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+      - id: existing
+        env:
+          REPOSITORY: otp
+          TAG: ${{ needs.resolve.outputs.app-version }}
+          FORCE: false
+        run: |
+          echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+          if [[ "$FORCE" != true ]] && aws ecr describe-images --repository-name "$REPOSITORY" --image-ids "imageTag=$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$REPOSITORY:$TAG already exists; skipping the build"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          # The tag to pin when something other than the deploy runs the image.
+          echo "Image: \`$REPOSITORY:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.existing.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: steps.existing.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/otp:${{ needs.resolve.outputs.app-version }}
+          cache-from: type=registry,ref=${{ steps.ecr.outputs.registry }}/otp:buildcache
+          cache-to: type=registry,ref=${{ steps.ecr.outputs.registry }}/otp:buildcache,mode=max,image-manifest=true
+      - id: timing
+        if: always()
+        env:
+          EXISTS: ${{ steps.existing.outputs.exists }}
+          START: ${{ steps.existing.outputs.start }}
+        run: |
+          if [[ "$EXISTS" == true ]]; then echo "duration=0s"; else echo "duration=$(( $(date +%s) - START ))s"; fi >> "$GITHUB_OUTPUT"
+      - name: Move the environment's latest tag
+        env:
+          REPOSITORY: otp
+          TAG: ${{ needs.resolve.outputs.app-version }}
+          ENVIRONMENT: ${{ needs.resolve.outputs.environment }}
+        run: |
+          set -euo pipefail
+          alias=latest
+          if [[ "$ENVIRONMENT" == staging ]]; then alias=latest-stg; fi
+          # A retag copies the manifest: nothing is pulled or pushed again.
+          image=$(aws ecr batch-get-image --repository-name "$REPOSITORY" --image-ids "imageTag=$TAG" --output json)
+          manifest=$(jq -r '.images[0].imageManifest' <<<"$image")
+          media_type=$(jq -r '.images[0].imageManifestMediaType' <<<"$image")
+          # The registry keeps latest and latest-stg mutable; a re-run finds the tag already there.
+          if ! out=$(aws ecr put-image --repository-name "$REPOSITORY" --image-tag "$alias" \
+              --image-manifest "$manifest" --image-manifest-media-type "$media_type" 2>&1); then
+            grep -q ImageAlreadyExistsException <<<"$out" || { echo "$out"; exit 1; }
+          fi
+          echo "Moved \`$REPOSITORY:$alias\` to \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [resolve, build]
+    # The build is skipped for chart-only repositories; only a real failure blocks the deploy.
+    if: always() && needs.resolve.result == 'success' && needs.build.result != 'failure' && needs.build.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    # Bounds a stuck deploy, which holds the environment's concurrency group: each app's own
+    # wait is bounded by deploy-timeout.
+    timeout-minutes: 60
+    environment: ${{ needs.resolve.outputs.github-environment }}
+    # One deploy per repository and environment at a time: a later run never races an
+    # earlier one to the values repository.
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ needs.resolve.outputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          # Reads the ArgoCD token and the signing key from Secrets Manager.
+          role-to-assume: ${{ vars.SHOTOOL_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.SHOTOOL_APP_ID }}
+          private-key: ${{ secrets.SHOTOOL_APP_PRIVATE_KEY }}
+          owner: shotl
+          repositories: platform-deployments
+          # Only what a deploy does: push commits. Not every permission the App was granted.
+          permission-contents: write
+      - name: shotool deploy
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/shotool:v4.4.1
+          SHOTOOL_ENVIRONMENT: ${{ needs.resolve.outputs.environment }}
+          SHOTOOL_APP_VERSION: ${{ needs.resolve.outputs.app-version }}
+          SHOTOOL_DEPLOYMENTS_DIR: k8s
+          SHOTOOL_PARALLELISM: 4
+          SHOTOOL_DEPLOY_TIMEOUT: 15m
+          SHOTOOL_BUILD_DURATION: ${{ needs.build.outputs.duration || '0s' }}
+          SHOTOOL_STARTED_AT: ${{ needs.resolve.outputs.started-at }}
+          SHOTOOL_NOT_ON_BRANCH: ${{ needs.resolve.outputs.not-on-branch }}
+          SHOTOOL_TAG_MESSAGE: ${{ needs.resolve.outputs.tag-message }}
+          SHOTOOL_LOG_LEVEL: info
+          SHOTOOL_VALUES_REPO_TOKEN: ${{ steps.token.outputs.token }}
+          # Both, chosen below: an `a && b || c` expression would fall back to staging's webhook
+          # whenever production's is empty.
+          PRODUCTION_WEBHOOK: ${{ secrets.PRODUCTION_DEPLOYMENT_SLACK_WEBHOOK_URL }}
+          STAGING_WEBHOOK: ${{ secrets.STAGING_DEPLOYMENT_SLACK_WEBHOOK_URL }}
+        run: |
+          if [[ "$SHOTOOL_ENVIRONMENT" == production ]]; then
+            export SHOTOOL_SLACK_WEBHOOK_URL="$PRODUCTION_WEBHOOK"
+          else
+            export SHOTOOL_SLACK_WEBHOOK_URL="$STAGING_WEBHOOK"
+          fi
+          unset PRODUCTION_WEBHOOK STAGING_WEBHOOK
+
+          # Only what shotool reads is forwarded: the AWS credentials of the OIDC role, the
+          # standard GITHUB_* provenance variables, and SHOTOOL_* settings. github.token is not.
+          forward=()
+          for name in $(env | cut -d= -f1 | grep -E '^(SHOTOOL_|AWS_|GITHUB_(ACTIONS|REPOSITORY|SHA|REF|ACTOR|RUN_ID|EVENT_NAME|EVENT_PATH|STEP_SUMMARY)$|RUNNER_TEMP$|CI$)'); do
+            forward+=(-e "$name")
+          done
+          docker run --rm "${forward[@]}" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            -v "$RUNNER_TEMP:$RUNNER_TEMP" -v "$GITHUB_EVENT_PATH:$GITHUB_EVENT_PATH:ro" \
+            -v "$GITHUB_STEP_SUMMARY:$GITHUB_STEP_SUMMARY" \
+            --user "$(id -u):$(id -g)" -e HOME="$RUNNER_TEMP" \
+            "$IMAGE" deploy
