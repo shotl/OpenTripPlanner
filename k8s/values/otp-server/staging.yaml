@@ -1,0 +1,8 @@
+app:
+  # Requests from 2 weeks of staging (2026-11, ~1.1Gi peak).
+  resources:
+    requests:
+      cpu: 10m
+      memory: 1392Mi
+    limits:
+      memory: 4Gi

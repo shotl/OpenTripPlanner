@@ -1,0 +1,59 @@
+# The OTP server: loads the graph the Airflow routing_otp_build DAG builds and uploads to S3, and
+# answers routing requests behind otp-oauth2-proxy.
+app:
+  component: server
+
+  # The ECR repository is named after the service, not after this repository.
+  image: { repository: otp }
+
+  # The image runs as root and listens on 80 (Dockerfile, script/entrypoint.sh): an exception to
+  # the restricted defaults until the image moves to an unprivileged user and port.
+  podSecurityContext: { runAsNonRoot: false }
+  securityContext:
+    capabilities: { add: [NET_BIND_SERVICE] }
+
+  # Service port 80: otp-oauth2-proxy calls http://otp-server.shotl.svc.cluster.local
+  ports:
+    http: { containerPort: 80 }
+
+  metrics: { port: http, path: /otp/actuators/prometheus }
+
+  # Loading the graph takes minutes: readiness waits up to 2.5 min, liveness 6 min after the
+  # first minute.
+  probes:
+    readiness:
+      httpGet: { path: /otp/actuators/health, port: http }
+      initialDelaySeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 15
+    liveness:
+      httpGet: { path: /otp/actuators/health, port: http }
+      initialDelaySeconds: 60
+      periodSeconds: 30
+      timeoutSeconds: 3
+      failureThreshold: 12
+
+  # S3: the graph, OSM and GTFS files.
+  aws: { role: otp }
+
+  # The Airflow DAG runs its build and restart pods as this service account
+  # (routing_otp_build.py), and restarts this Deployment after a new graph.
+  rbac:
+    rules:
+      - apiGroups: [apps]
+        resources: [deployments]
+        resourceNames: [otp-server]
+        verbs: [get, list, watch, patch]
+
+  volumes:
+    build:
+      mountPath: /build
+      emptyDir: { sizeLimit: 5Gi }
+
+  # --max-memory is the JVM heap in GB (-Xmx3G); the memory limit leaves 1Gi above it.
+  args: ["--max-memory", "3", "serve"]
+
+  env:
+    ENVIRONMENT: "{{ .App.Environment }}"
+
+  apm: { newRelic: true }
