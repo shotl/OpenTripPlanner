@@ -1,5 +1,5 @@
 # The OTP server: loads the graph the Airflow routing_otp_build DAG builds and uploads to S3, and
-# answers routing requests behind otp-oauth2-proxy.
+# answers routing requests.
 app:
   component: server
 
@@ -12,9 +12,18 @@ app:
   securityContext:
     capabilities: { add: [NET_BIND_SERVICE] }
 
-  # Service port 80: otp-oauth2-proxy calls http://otp-server.shotl.svc.cluster.local
+  # Service port 80: in-cluster callers use http://otp-server.shotl.svc.cluster.local
   ports:
     http: { containerPort: 80 }
+
+  # Staff only: the load balancer signs people in with Google before it forwards a request. The
+  # hostname needs https://<hostname>/oauth2/idpresponse among the redirect URIs of the
+  # environment's Google client.
+  expose:
+    http:
+      gateway: ops
+      hostnames: ["otp.{{ .Environment.publicHostedZoneDomain }}"]
+      auth: google
 
   metrics: { port: http, path: /otp/actuators/prometheus }
 
