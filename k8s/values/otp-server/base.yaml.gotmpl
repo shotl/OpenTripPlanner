@@ -19,9 +19,11 @@ app:
   # Staff only: the load balancer signs people in with Google before it forwards a request. The
   # hostname needs https://<hostname>/oauth2/idpresponse among the redirect URIs of the
   # environment's Google client.
+  # Behind CloudFront: the internal tools gateway is the origin of the tools distribution, whose
+  # zone wildcard carries the name.
   expose:
     http:
-      gateway: ops
+      gateway: tools
       hostnames: ["otp.{{ .Environment.publicHostedZoneDomain }}"]
       auth: google
 
