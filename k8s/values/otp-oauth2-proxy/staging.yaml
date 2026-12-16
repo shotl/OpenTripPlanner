@@ -1,7 +1,0 @@
-oauth2-proxy:
-  # Behind CloudFront: the internal tools gateway is the origin of the staging tools distribution,
-  # whose zone wildcard carries otp.stg.euw1.shotl.com. Named here because the environment facts
-  # have no key for it yet; production stays on the ops gateway until it has that distribution.
-  gatewayApi:
-    gatewayRef:
-      name: tools-gateway
