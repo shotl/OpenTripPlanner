@@ -1,0 +1,12 @@
+app:
+  # A single replica: not on spot, where a reclaim would stop the only one.
+  placement: { capacity: on-demand }
+
+  # Requests from 2 weeks of production (2026-11): ~1.9Gi peak; 250m covers startup, the CPU
+  # peak, after every daily graph rebuild.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 2336Mi
+    limits:
+      memory: 4Gi
