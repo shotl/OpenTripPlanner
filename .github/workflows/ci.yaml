@@ -1,0 +1,34 @@
+name: CI
+
+# The `check` job is the required status check on pull requests (iac/infrastructure's GitHub org
+# unit names it), so keep its id and keep it a single job: no `name:` and no matrix, either of
+# which changes the check's context. deploy.yaml calls this workflow too, so every push to
+# feature/drt-mode and every v* tag is tested before it deploys. The upstream workflows
+# (cibuild.yml and the rest) run only on upstream's branches or repository.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      # OTP's unit tests, as upstream's cibuild.yml runs them, without its formatting check
+      # (prettier needs Node) and coverage upload. The image build compiles the shaded jar.
+      - run: mvn -B --no-transfer-progress test -P prettierSkip
