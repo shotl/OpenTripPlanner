@@ -1,4 +1,10 @@
 app:
+  # Behind CloudFront: the internal tools gateway is the origin of the staging tools distribution,
+  # whose zone wildcard carries otp.stg.euw1.shotl.com.
+  expose:
+    http:
+      gateway: tools
+
   # Requests from 2 weeks of staging (2026-11, ~1.1Gi peak).
   resources:
     requests:
